@@ -15,26 +15,35 @@ function communication(row: Component): { peer: string; text: string; sent: bool
     customType?: string; content?: unknown; details?: Record<string, unknown>;
   } };
   const message = state.message;
-  if (message && ["subagent_result", "subagent_ping"].includes(message.customType ?? "")) {
+  if (message?.customType === "subagent_result" || message?.customType === "subagent_ping") {
     const details = message.details;
     const text = message.customType === "subagent_ping" ? details?.message : message.content;
     if (typeof text === "string" && typeof details?.name === "string") {
-      return { peer: safeTitle(`${details.name}${typeof details.agent === "string" && details.agent !== details.name ? ` (${details.agent})` : ""}`), text, sent: false };
+      return { peer: `${details.name}${typeof details.agent === "string" && details.agent !== details.name ? ` (${details.agent})` : ""}`, text, sent: false };
     }
   }
   const args = state.args;
-  const field = state.toolName === "subagent" ? "task"
-    : ["subagent_resume", "subagent_send", "caller_ping"].includes(state.toolName ?? "") ? "message" : undefined;
+  const name = state.toolName;
+  const field = name === "subagent" ? "task"
+    : name === "subagent_resume" || name === "subagent_send" || name === "caller_ping" ? "message" : undefined;
   if (field && typeof args?.[field] === "string") {
     const peer = args.name ?? args.agent ?? (state.toolName === "caller_ping" ? "Parent" : "Subagent");
-    if (typeof peer === "string" || typeof peer === "number") return { peer: safeTitle(String(peer)), text: args[field] as string, sent: true };
+    if (typeof peer === "string" || typeof peer === "number") return { peer: String(peer), text: args[field] as string, sent: true };
   }
 }
 
+interface Exchange {
+  peer: string;
+  text: string;
+  sent: boolean;
+  status: "" | " [failed]" | " [pending]";
+  label?: string;
+  body?: Markdown;
+}
 interface CachedRun {
   rows: readonly RunRow[];
   terminal: boolean;
-  content: readonly (Component[] | undefined)[];
+  content: readonly (Component[] | Exchange | undefined)[];
   fragment: Component;
 }
 interface Group { kind: "tools"; rows: ToolRow[] }
@@ -133,6 +142,8 @@ export function mountToolGroups(
   icons: TranscriptIcons = defaultTranscriptIcons,
   skillDescription: (name: string) => string = () => "",
   notices: Settings["transcriptNotices"] = defaultTranscriptNotices,
+  copyText: (text: string) => Promise<void> = Pi.copyToClipboard,
+  onCopyError: () => void = () => console.error("clear-pi: clipboard copy failed"),
 ): () => void {
   const chat = findChat(tui);
   const Tool = Pi.ToolExecutionComponent;
@@ -141,6 +152,31 @@ export function mountToolGroups(
   const Custom = Pi.CustomMessageComponent;
   if (!chat || [Tool, Message, User, Custom].some((Row) => typeof Row !== "function")) return () => {};
 
+  const copiedRows = new WeakSet<Component>();
+  const copyingRows = new WeakSet<Component>();
+  const copyRow = async (row: Component, text: string, invalidateFragment: () => void) => {
+    const repaintCopyIcon = () => {
+      invalidateFragment();
+      tui.requestRender();
+    };
+    if (copyingRows.has(row)) return;
+    copyingRows.add(row);
+    if (copiedRows.delete(row)) repaintCopyIcon();
+    try { await copyText(text); }
+    catch { if (active) onCopyError(); return; }
+    finally { copyingRows.delete(row); }
+    if (!active) return;
+    copiedRows.add(row);
+    repaintCopyIcon();
+  };
+  const copyFrame = (row: Pi.UserMessageComponent | Pi.AssistantMessageComponent, content: Component, options: FrameOptions,
+    invalidateFragment: () => void, foreground?: string) =>
+    framed(content, options, foreground, {
+      write: text => { void copyRow(row, text, invalidateFragment); },
+      copied: copiedRows.has(row),
+      // Pi 1.6.0 stores its actual output padding on both native message rows.
+      outputPad: (row as unknown as { outputPad?: number }).outputPad === 1 ? 1 : 0,
+    });
   const view = new Container();
   const nativeRender = chat.render;
   const nativeMouse = chat.handleMouse;
@@ -149,6 +185,20 @@ export function mountToolGroups(
   let completedRuns = new WeakMap<RunRow, CachedRun>();
   let completedPrompts = new WeakMap<Pi.UserMessageComponent, { content: Component[]; fragment: Component }>();
   let noticeCards = new WeakMap<Component, Component>();
+  let exchanges = new WeakMap<Component, Exchange>();
+  const exchangeFor = (row: Component) => {
+    if (!(row instanceof Tool || row instanceof Custom)) return;
+    const exchange = communication(row);
+    if (!exchange) return;
+    const state = row instanceof Tool ? row as unknown as { result?: { isError?: boolean }; isPartial?: boolean } : undefined;
+    const status = state ? state.result?.isError ? " [failed]" : !state.result || state.isPartial ? " [pending]" : "" : "";
+    const saved = exchanges.get(row);
+    if (saved && saved.peer === exchange.peer && saved.text === exchange.text && saved.sent === exchange.sent && saved.status === status) return saved;
+    const next: Exchange = { ...exchange, status };
+    exchanges.set(row, next);
+    return next;
+  };
+  const rowContent = (row: RunRow) => row instanceof Message ? assistantState(row).contentContainer?.children : exchangeFor(row);
   const clearCache = () => {
     completedRuns = new WeakMap();
     completedPrompts = new WeakMap();
@@ -157,6 +207,7 @@ export function mountToolGroups(
   const invalidate: typeof chat.invalidate = () => {
     // Pi calls chat.invalidate() as part of theme changes (including terminal color reports).
     clearCache();
+    exchanges = new WeakMap(); // Cached Markdown owns its theme and width-dependent layout.
     nativeInvalidate.call(chat);
   };
   const overrides = new WeakMap<Component, { revision: number; expanded: boolean }>();
@@ -224,25 +275,28 @@ export function mountToolGroups(
     const sections: (Assistant | Group | { kind: "other"; component: Component })[] = [];
     let assistant: Assistant | undefined;
     let group: Group | undefined;
+    let expandedTools = false;
     // The marker and either arrow occupy the same column. Render once at the
     // final wrapping width, then choose which marker to use after grouping.
     const messageWidth = frames ? activityWidth(width) : width;
 
     for (const child of children) {
-      const exchange = communication(child);
+      const exchange = exchangeFor(child);
       if (exchange) {
-        const body = new Markdown(exchange.text, 0, 0, Pi.getMarkdownTheme());
+        const expanded = isExpanded(child);
+        if (expanded && child instanceof Tool) expandedTools = true;
         sections.push({ kind: "other", component: {
-          invalidate() { body.invalidate(); },
+          invalidate() { exchange.body?.invalidate(); },
           render(width) {
-            const state = child instanceof Tool ? child as unknown as { result?: { isError?: boolean }; isPartial?: boolean } : undefined;
-            const status = state ? state.result?.isError ? " [failed]" : !state.result || state.isPartial ? " [pending]" : "" : "";
-            const action = state?.result?.isError ? "failed to send the message to" : exchange.sent ? "sent the message to" : "received message from";
-            const label = `I have ${action} ${exchange.peer}: ${noticePreview(exchange.text)}${status}`;
-            if (child instanceof Tool) syncRow(child, isExpanded(child));
-            return [truncateToWidth(`${theme.fg("accent", glyph(isExpanded(child)))} ${label}`, width),
-              ...(isExpanded(child) ? body.render(Math.max(1, width - 2)).map(line => truncateToWidth(`  ${line}`, width, "")) : []),
-              ...(isExpanded(child) && child instanceof Tool ? child.render(width) : [])];
+            if (exchange.label === undefined) {
+              const action = exchange.status === " [failed]" ? "failed to send the message to" : exchange.sent ? "sent the message to" : "received message from";
+              exchange.label = `I have ${action} ${safeTitle(exchange.peer)}: ${noticePreview(exchange.text)}${exchange.status}`;
+            }
+            if (child instanceof Tool) syncRow(child, expanded);
+            const body = expanded ? (exchange.body ??= new Markdown(exchange.text, 0, 0, Pi.getMarkdownTheme())) : undefined;
+            return [truncateToWidth(`${theme.fg("accent", glyph(expanded))} ${exchange.label}`, width),
+              ...(body ? body.render(Math.max(1, width - 2)).map(line => truncateToWidth(`  ${line}`, width, "")) : []),
+              ...(expanded && child instanceof Tool ? child.render(width) : [])];
           },
           handleMouse(event) {
             if (event.y !== 0 || event.type !== "click" || event.button !== "left") return;
@@ -278,7 +332,6 @@ export function mountToolGroups(
     }
 
     const inline = new Set<Group>();
-    let expandedTools = false;
     for (const section of sections) {
       if (section.kind === "assistant") {
         const { group } = section;
@@ -350,7 +403,7 @@ export function mountToolGroups(
     if (!run.length) return;
     const saved = completed ? completedRuns.get(run[0]) : undefined;
     if (saved?.terminal === terminal && saved.rows.length === run.length && run.every((row, i) =>
-      row === saved.rows[i] && (!(row instanceof Message) || assistantState(row).contentContainer?.children === saved.content[i]))) {
+      row === saved.rows[i] && rowContent(row) === saved.content[i])) {
       view.addChild(saved.fragment);
       return;
     }
@@ -364,7 +417,7 @@ export function mountToolGroups(
     const thinking = answer && assistantState(answer).lastMessage?.content.some((block) => block.type === "thinking")
       ? activityInfo(answerLines(answer, "thinking"), icons.activity) : undefined;
     if (work.length || thinking) {
-      let offset = 0;
+      let visibleRows: number[] = [];
       let height = 0;
       part.addChild(framed({
         invalidate() {},
@@ -373,13 +426,23 @@ export function mountToolGroups(
           if (thinking) activity.addChild(thinking);
           const lines = activity.render(width);
           height = lines.length;
-          offset = height > 0 && !hasContent(lines[0]) ? 1 : 0;
-          return lines.slice(offset);
+          // Compact only the framed activity. Preserve source row coordinates
+          // for native tool controls, and never discard image transport lines.
+          const offset = height > 0 && !hasContent(lines[0]) ? 1 : 0;
+          visibleRows = lines.flatMap((line, index) => {
+            const visible = options.agentActivity.enabled ? hasContent(line) : index >= offset;
+            return visible ? [index] : [];
+          });
+          return visibleRows.map(index => lines[index]);
         },
-        handleMouse: (event) => activity.handleMouse({ ...event, y: event.y + offset, height }),
+        handleMouse: (event) => {
+          const y = visibleRows[event.y];
+          if (y === undefined) return;
+          return activity.handleMouse({ ...event, y, height });
+        },
       }, options.agentActivity, foregroundAnsi(activityGray[theme.appearance === "light" ? "light" : "dark"], getTerminalColorMode())));
     }
-    if (answer) part.addChild(framed(answerLines(answer, "answer"), options.agentAnswer));
+    if (answer) part.addChild(copyFrame(answer, answerLines(answer, "answer"), options.agentAnswer, () => completedRuns.delete(run[0])));
     if (!completed) {
       for (const child of part.children) view.addChild(child);
       return;
@@ -390,13 +453,13 @@ export function mountToolGroups(
     view.addChild(fragment);
     // Tool renderers and image conversion can update independently. Keep visible tools
     // and image transport live instead of relying on their private invalidation paths.
-    if (!run.some(communication) && !expandedTools && !lines.some(isImageLine) && run.every((row) => {
+    if (!expandedTools && !lines.some(isImageLine) && run.every((row) => {
       if (!(row instanceof Message)) return true;
       const { contentContainer, isStreaming } = assistantState(row);
       return contentContainer && isStreaming === false;
     })) {
       completedRuns.set(run[0], { rows: run, terminal, fragment,
-        content: run.map((row) => row instanceof Message ? assistantState(row).contentContainer?.children : undefined) });
+        content: run.map(rowContent) });
     } else {
       completedRuns.delete(run[0]);
     }
@@ -408,7 +471,7 @@ export function mountToolGroups(
       view.addChild(saved.fragment);
       return;
     }
-    const prompt = framed(row, options.userPrompt, "");
+    const prompt = copyFrame(row, row, options.userPrompt, () => completedPrompts.delete(row), "");
     if (!completed) {
       view.addChild(prompt);
       return;
@@ -448,7 +511,7 @@ export function mountToolGroups(
         if (child instanceof Tool || (child instanceof Message && assistantState(child).lastMessage?.content.length)) nextWork = true;
       }
       for (const [index, child] of chat.children.entries()) {
-        if (child instanceof Message || child instanceof Tool || (child instanceof Custom && communication(child))) {
+        if (child instanceof Message || child instanceof Tool || (child instanceof Custom && exchangeFor(child))) {
           run.push(child);
           continue;
         }

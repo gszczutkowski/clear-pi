@@ -6,6 +6,29 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { defaultFooter, loadSettings, parseSettings } from "../config.ts";
 
+test("status icons use the requested code points in defaults and shipped configuration", () => {
+  const defaults = parseSettings({}).progressIcons.status;
+  const shipped = loadSettings(new URL("../config.json", import.meta.url)).settings.progressIcons.status;
+  const expected = {
+    in_progress: 0xF0766, failed: 0xF468, completed: 0xF05E1,
+    infrastructure_error: 0xF05D6, help_requested: 0xF0625, blocked: 0xF0377, partial: 0xF0AA1,
+  };
+  for (const [key, point] of Object.entries(expected)) {
+    const status = key as keyof typeof defaults;
+    assert.equal(defaults[status], String.fromCodePoint(point));
+    assert.equal(shipped[status], defaults[status]);
+  }
+  assert.equal(defaults.complete, defaults.completed);
+  assert.equal(defaults.accepted, defaults.completed);
+  assert.equal(defaults.changes_required, defaults.failed);
+});
+
+test("coordinator icons use F048D and F048E in defaults and shipped configuration", () => {
+  const expected = { normal: String.fromCodePoint(0xF048D), problem: String.fromCodePoint(0xF048E) };
+  assert.deepEqual(parseSettings({}).progressIcons.roles.coordinator, expected);
+  assert.deepEqual(loadSettings().settings.progressIcons.roles.coordinator, expected);
+});
+
 test("partial settings validate types, colors and title controls independently", () => {
   const { frames, footer } = parseSettings({
     frames: { agentAnswer: { title: "Good\n\x1b[31manswer\x1b[0m", color: "#aa33cc", enabled: false },

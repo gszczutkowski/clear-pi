@@ -1,4 +1,4 @@
-import type { ExtensionContext, Theme, ReadonlyFooterDataProvider } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, ReadonlyFooterDataProvider } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { CACHE_MS, duration, type UsageClient } from "./usage.ts";
 import { stripVTControlCharacters } from "node:util";
@@ -75,7 +75,7 @@ function footerStats(ctx: ExtensionContext, options: FooterOptions) {
 export function quotaText(client: UsageClient | undefined, now: number, barWidth = 8, compact = false, colored = false,
   icon = defaultFooter.codexQuota.icon): string {
   const snapshot = client?.snapshot;
-  if (!snapshot) return `Codex ${client ? client.failure ?? "loading" : "unsupported provider"}`;
+  if (!snapshot) return `${client?.label ?? "Codex"} ${client ? client.failure ?? "loading" : "unsupported provider"}`;
   const windows = snapshot.windows.map((window) => {
     const label = window.seconds ? duration(window.seconds * 1000) : window.kind;
     const remaining = 100 - window.used;
@@ -88,10 +88,10 @@ export function quotaText(client: UsageClient | undefined, now: number, barWidth
       : `${label} ${bar} ${Math.round(remaining)}% • ${countdown}`;
   }).join(" · ");
   const stale = client.failure || now - snapshot.at >= CACHE_MS || snapshot.windows.some(w => w.resetAt !== undefined && w.resetAt <= now);
-  return `Codex ${windows}${snapshot.blocked ? " · limited" : ""}${stale ? ` · stale${client.failure ? ` (${client.failure})` : ""}` : ""}`;
+  return `${client?.label ?? "Codex"} ${windows}${snapshot.blocked ? " · limited" : ""}${stale ? ` · stale${client.failure ? ` (${client.failure})` : ""}` : ""}`;
 }
 
-export function renderFooter(ctx: ExtensionContext, theme: Theme, data: ReadonlyFooterDataProvider,
+export function renderFooter(ctx: ExtensionContext, data: ReadonlyFooterDataProvider,
   client: UsageClient | undefined, width: number, now = Date.now(), options: FooterOptions = defaultFooter): string[] {
   width = Math.max(0, Math.floor(width));
   if (width === 0) return [];
@@ -122,7 +122,8 @@ export function renderFooter(ctx: ExtensionContext, theme: Theme, data: Readonly
     options.received.enabled && withIcon(options.received.icon, fmt(tokens!.received)), options.context.enabled && contextMetric];
   const details = (stage: number) => [
     options.model.enabled && withIcon(options.model.icon, stage === 0 ? model : truncateToWidth(model, stage === 1 ? 18 : 12, "…"), stage === 2),
-    ...metrics, options.codexQuota.enabled && quotaText(client, now, stage === 0 ? 8 : 3, stage === 2, true, options.codexQuota.icon),
+    ...metrics, options.codexQuota.enabled && (!client && ctx.model?.provider === "kiro" ? "Kiro unsupported endpoint"
+      : quotaText(client, now, stage === 0 ? 8 : 3, stage === 2, true, options.codexQuota.icon)),
   ].filter(Boolean).join(stage === 2 ? "•" : " • ");
   let second = details(0);
   if (visibleWidth(second) > width) second = details(1);

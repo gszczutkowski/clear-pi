@@ -1,4 +1,6 @@
 {
+  "questionnaire": true,
+  "jobDone": { "enabled": true, "soundPath": "sounds/task-done.wav" },
   "frames": {
     "userPrompt": {
       "enabled": true,
@@ -28,9 +30,10 @@
     "icons": {
       "main": "󰙅", "agents": "󱙺", "info": "󰋼", "runtime": "󱞩", "checked": "󰱒", "unchecked": "󰄱",
       "status": {
-        "pending": "󰋼", "in_progress": "󰋼", "in_review": "󰋼", "accepted": "󰄬", "failed": "󰅖",
-        "blocked": "󰂭", "skipped": "󰋼", "cancelled": "󰋼", "completed": "󰄬", "help_requested": "󰂭",
-        "saved": "󰋼", "assigned": "󰋼", "unknown": "󰋼", "complete": "󰄬", "partial": "󰀪", "changes_required": "󰀦"
+        "pending": "󰋼", "in_progress": "󰝦", "in_review": "󰝦", "accepted": "󰗡", "failed": "",
+        "blocked": "󰍷", "skipped": "󰋼", "cancelled": "󰋼", "completed": "󰗡", "help_requested": "󰘥",
+        "saved": "󰋼", "assigned": "󰝦", "unknown": "󰋼", "complete": "󰗡", "partial": "󰪡", "changes_required": "",
+        "infrastructure_error": "󰗖"
       },
       "roles": {
         "worker": { "normal": "󰢻", "problem": "󱏏" },
@@ -39,7 +42,7 @@
         "documenter": { "normal": "󰨸", "problem": "󱘡" },
         "scout": { "normal": "󰆌", "problem": "󰮁" },
         "architect": { "normal": "󰺾", "problem": "󱕛" },
-        "coordinator": { "normal": "󱙺", "problem": "󱙻" },
+        "coordinator": { "normal": "󰒍", "problem": "󰒎" },
         "other": { "normal": "󱙺", "problem": "󱙻" }
       }
     }

@@ -1,10 +1,13 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { copyToClipboard, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { mountQuestionnaire } from "./questionnaire.ts";
+import { mountPromptNavigation } from "./prompt-navigation.ts";
 import { loadSettings, parseSettings } from "./config.ts";
 import { quotaText, renderFooter } from "./footer.ts";
 import { mountToolGroups } from "./tool-groups.ts";
 import { mountExtensionLabels } from "./extension-labels.ts";
-import { UsageClient } from "./usage.ts";
+import { kiroUsageProvider, UsageClient, type UsageProvider } from "./usage.ts";
 import { createProgressDashboard } from "./progress.ts";
+import { createJobDone, mountJobDoneTrigger } from "./job-done.ts";
 
 export default function clearPi(pi: ExtensionAPI) {
   let client: UsageClient | undefined;
@@ -17,6 +20,10 @@ export default function clearPi(pi: ExtensionAPI) {
 
   const render = () => requestRender?.();
   const progress = createProgressDashboard(pi);
+  const jobDone = createJobDone();
+  const resetJobDone = mountJobDoneTrigger(pi, () => !!context && settings.jobDone.enabled, ctx => {
+    jobDone.play(settings.jobDone, message => ctx.ui.notify(message, "warning"));
+  });
   const syncQuota = () => {
     clearTimeout(quotaTimer);
     quotaTimer = undefined;
@@ -43,7 +50,7 @@ export default function clearPi(pi: ExtensionAPI) {
     const current = client;
     const ctx = context;
     if (!current || !ctx) return;
-    const pending = current.refresh(() => ctx.modelRegistry.getProviderAuth("openai-codex"));
+    const pending = current.refresh(() => ctx.modelRegistry.getProviderAuth(current.provider.provider));
     syncQuota();
     await pending;
     if (current === client) syncQuota();
@@ -57,16 +64,25 @@ export default function clearPi(pi: ExtensionAPI) {
   };
   const selectProvider = (ctx: ExtensionContext) => {
     context = ctx;
-    // Same-provider model switches preserve cache and any in-flight refresh.
-    if (!settings.footer.codexQuota.enabled || ctx.model?.provider !== "openai-codex") stopClient();
-    else if (!client) {
-      client = new UsageClient({ fetch: (...args) => fetch(...args), now: Date.now });
+    // Preserve cache and in-flight work only for the same validated provider/region/profile.
+    const model = ctx.model;
+    const selected: UsageProvider | undefined = model?.provider === "kiro" ? kiroUsageProvider(model)
+      : model?.provider === "openai-codex" ? { provider: "openai-codex" } : undefined;
+    if (!settings.footer.codexQuota.enabled || !selected) stopClient();
+    else {
+      const current = client?.provider;
+      if (current?.provider !== selected.provider || current.region !== selected.region || current.profileArn !== selected.profileArn) stopClient();
+    }
+    if (settings.footer.codexQuota.enabled && selected && !client) {
+      client = new UsageClient({ fetch: (...args) => fetch(...args), now: Date.now }, selected);
       void refresh();
       return; // Loading already requested a repaint.
     }
     render();
   };
   const stop = () => {
+    resetJobDone();
+    jobDone.stop();
     progress.stop();
     stopClient();
     disposeFooter?.();
@@ -77,8 +93,10 @@ export default function clearPi(pi: ExtensionAPI) {
     stop();
     // Component factories and polling belong only to an interactive TUI.
     if (ctx.mode !== "tui") return;
+    mountPromptNavigation(ctx);
     const config = loadSettings();
     settings = config.settings;
+    mountQuestionnaire(pi, settings.questionnaire);
     if (config.warning) ctx.ui.notify(config.warning, "warning");
     context = ctx;
     ctx.ui.setFooter((tui, theme, footerData) => {
@@ -90,7 +108,8 @@ export default function clearPi(pi: ExtensionAPI) {
         .map((command) => [command.name.replace(/^skill:/, ""), command.description ?? ""]));
       const unmountExtensionLabels = mountExtensionLabels(tui);
       const unmountToolGroups = mountToolGroups(tui, theme, () => ctx.ui.getToolsExpanded(), settings.frames, settings.transcriptIcons,
-        (name) => skills.get(name) ?? "", settings.transcriptNotices);
+        (name) => skills.get(name) ?? "", settings.transcriptNotices, copyToClipboard,
+        () => ctx.ui.notify("clear-pi: clipboard copy failed", "error"));
       const dispose = () => {
         if (disposed) return;
         disposed = true;
@@ -105,7 +124,7 @@ export default function clearPi(pi: ExtensionAPI) {
       return {
         dispose,
         invalidate() {},
-        render: (width) => !disposed && context ? renderFooter(context, theme, footerData, client, width, Date.now(), settings.footer) : [],
+        render: (width) => !disposed && context ? renderFooter(context, footerData, client, width, Date.now(), settings.footer) : [],
       };
     });
     selectProvider(ctx);
@@ -124,17 +143,23 @@ export default function clearPi(pi: ExtensionAPI) {
     return { action: "handled" };
   });
   pi.on("model_select", (_event, ctx) => { if (context) selectProvider(ctx); });
-  const updateContext = (_event: unknown, ctx: ExtensionContext) => {
+  const updateContext = (event: { type: string }, ctx: ExtensionContext) => {
     if (!context) return;
     context = ctx;
-    progress.update(ctx);
+    progress.update(ctx, event.type === "session_tree" || event.type === "session_compact");
     render();
   };
   pi.on("tool_execution_end", updateContext);
-  pi.on("thinking_level_select", updateContext);
+  pi.on("thinking_level_select", (_event, ctx) => {
+    if (!context) return;
+    context = ctx;
+    render(); // Only the footer uses the active agent's thinking level.
+  });
   pi.on("session_tree", updateContext);
   pi.on("session_compact", updateContext);
   pi.on("message_end", updateContext);
+  // Pi emits message_end before persisting the entry. Turn and settlement see saved messages.
+  pi.on("turn_end", (_event, ctx) => { if (context) progress.update(ctx); });
   pi.on("agent_settled", updateContext);
   pi.on("session_shutdown", (_event, ctx) => {
     stop();

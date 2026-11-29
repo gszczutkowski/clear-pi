@@ -61,9 +61,9 @@ test("compact panel nests assignments with runtime metadata, without accepting t
     ] }),
   ] }], unassigned: [], notice: "Full report only" };
   const rendered = renderProgress(view, 140, { compact: true }).join("\n");
-  assert.match(rendered, /Main Agent ─+ 󰄬/);
+  assert.match(rendered, /Main Agent ─+ 󰗡/);
   assert.doesNotMatch(rendered.split("\n")[0], /Change layout/);
-  assert.match(rendered, /󰄬 0\/1 · 󱙺 3/);
+  assert.match(rendered, /󰗡 0\/1 · 󱙺 3/);
   assert.match(rendered, /󰢻 󰛐/);
   assert.doesNotMatch(rendered, /✓|OK/);
 });
@@ -84,7 +84,7 @@ test("a single standalone operation uses a short model name and compact tree lay
   const operation = run({ name: "review-tests", role: "reviewer", status: "RESULT REPORTED",
     model: "openai-codex/gpt-6.1-terra", thinking: "low" });
   const view: ProgressView = { title: null, tasks: [], unassigned: [operation] };
-  assert.deepEqual(compact(view), ["", "󰄬 review-tests · completed · Implementation ready for review",
+  assert.deepEqual(compact(view), ["", "󰗡 review-tests · completed · Implementation ready for review",
     "  \u{F17A9} 󰛐  gpt-6.1-terra ·  low"]);
   assert.match(output(view), / gpt-6.1-terra/);
   assert.deepEqual(compact(view, { maxRuns: 0 }), ["", "… 1 row hidden (limit) · full"]);
@@ -113,13 +113,13 @@ test("standalone counts include nested operations even when a run limit hides th
   const view: ProgressView = { title: null, tasks: [], unassigned: [
     run({ name: "parent", status: "ASSIGNED", children: [run({ name: "retry-me", status: "FAILURE REPORTED" })] }),
   ] };
-  assert.deepEqual(compact(view, { maxRuns: 1 }), ["", "󰋼 parent · assigned · Implementation ready for review", "  \u{F17A9} 󰢻  test-model ·  high"]);
-  assert.match(output(view), /Delivery: failed/);
+  assert.deepEqual(compact(view, { maxRuns: 1 }), ["", "󰝦 parent · assigned · Implementation ready for review", "  \u{F17A9} 󰢻  test-model ·  high"]);
+  assert.match(output(view), /Delivery: infrastructure error/);
 });
 
 test("a recorded plan with zero stages still uses plan layout", () => {
   const view: ProgressView = { title: "No active plan", tasks: [], unassigned: [run({ status: "ASSIGNED" })] };
-  assert.deepEqual(compact(view).slice(0, 4), ["", "󰋼 Implement · assigned · Implementation ready for review", "  \u{F17A9} 󰢻  test-model ·  high"]);
+  assert.deepEqual(compact(view).slice(0, 4), ["", "󰝦 Implement · assigned · Implementation ready for review", "  \u{F17A9} 󰢻  test-model ·  high"]);
   assert.match(output(view), /Mode: Agents/);
 });
 
@@ -135,13 +135,13 @@ test("compact viewport omits whole run rows and shows its truncation marker insi
 
 test("details use nested rounded task and role boxes with descriptive results", () => {
   const rendered = output();
-  for (const label of ["╭─ Task T1: Feature one", "╭─ 󱙺 coordinator: Implement", "╭─ 󰢻 worker: Implement", "╭─ 󰛐 reviewer: Review", "╭─ 󱏵 tester: Test", "╭─ Unassigned runs", "╭─ 󰆌 scout: Investigate"]) {
+  for (const label of ["╭─ Task T1: Feature one", "╭─ 󰒍 coordinator: Implement", "╭─ 󰢻 worker: Implement", "╭─ 󰛐 reviewer: Review", "╭─ 󱏵 tester: Test", "╭─ Unassigned runs", "╭─ 󰆌 scout: Investigate"]) {
     assert.ok(rendered.includes(label), label);
   }
   assert.match(rendered, /│ │ │ │ ╭─ 󰛐 reviewer: Review/);
   assert.match(rendered, /Task:   Build the feature/);
   assert.match(rendered, /Delivery: completed/);
-  assert.match(rendered, /Delivery: failed/);
+  assert.match(rendered, /Delivery: infrastructure error 󰗖/);
   assert.match(rendered, /Result: Needs another review/);
   assert.match(rendered, / test-model ·  high/);
   assert.match(rendered, /Notice: Retry pending/);
@@ -155,7 +155,7 @@ test("default concise view retains feature checklist and descendant counts witho
   assert.equal(rendered, output(fixture(), false));
   assert.match(rendered, /T1 Feature one/);
   assert.match(rendered, /T2 Feature two/);
-  assert.match(rendered, /󰄬 1\/2 · 󱙺 5/);
+  assert.match(rendered, /󰗡 1\/2 · 󱙺 5/);
   assert.doesNotMatch(rendered, /╭─ worker|Task: Build|test-model/);
 });
 

@@ -1,9 +1,9 @@
 import { watch, type FSWatcher } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
 import { defaultProgress, defaultProgressIcons, type ProgressIcons, type ProgressOptions } from "./config.ts";
-import { createProgressReader, type ProgressSnapshot, type ProgressWatch } from "./progress-data.ts";
+import { createProgressReader, isProgressEntry, type ProgressChanges, type ProgressSnapshot, type ProgressWatch } from "./progress-data.ts";
 import { saveProgressExport } from "./progress-export.ts";
 import { prepareProgress, renderProgress, type PreparedProgress, type ProgressView } from "./progress-view.ts";
 
@@ -15,14 +15,28 @@ const actionList = ACTIONS.join("|");
 const summaryHint = "/clear-progress expand — summary · /clear-progress full — full report";
 const empty: ProgressView = { title: null, tasks: [], unassigned: [] };
 
-function branchKey(manager: ExtensionContext["sessionManager"]): string | undefined {
+type Manager = ExtensionContext["sessionManager"];
+function branchPoint(manager: Manager) {
   const id = manager.getHeader()?.id;
   const file = manager.getSessionFile();
-  return id && file ? JSON.stringify([id, manager.getSessionDir(), file, manager.getLeafId()]) : undefined;
+  const scope = id && file ? JSON.stringify([id, manager.getSessionDir(), file]) : undefined;
+  const leaf = scope ? manager.getLeafId() : null;
+  return { manager, scope, leaf, key: scope ? JSON.stringify([scope, leaf]) : undefined };
+}
+const branchKey = (manager: Manager) => branchPoint(manager).key;
+
+function extendsWithoutProgress(manager: Manager, from: string | null, leaf: string | null) {
+  // Walk only newly appended entries. A rewind, sibling branch, or unknown path fails closed.
+  for (let count = 0; leaf !== from && count < 256; count++) {
+    const entry = leaf ? manager.getEntry?.(leaf) : undefined;
+    if (!entry || isProgressEntry(entry)) return false;
+    leaf = entry.parentId;
+  }
+  return leaf === from;
 }
 
 interface DashboardDependencies {
-  createReader?: () => (manager: ExtensionContext["sessionManager"]) => Promise<ProgressSnapshot>;
+  createReader?: () => (manager: Manager, changes?: ProgressChanges) => Promise<ProgressSnapshot>;
   watch?: typeof watch;
   render?: typeof renderProgress;
 }
@@ -42,10 +56,13 @@ export function createProgressDashboard(pi: ExtensionAPI, dependencies: Dashboar
   };
   let projection: { key: string | undefined; view: ProgressView; exportable: boolean; generation: number; covered: boolean } | undefined;
   let read: ReturnType<typeof readFactory> | undefined;
-  const watchers = new Map<string, { watcher: FSWatcher; names: Set<ProgressWatch["filename"]> }>();
+  const watchers = new Map<string, { watcher: FSWatcher; targets: ProgressWatch[] }>();
   let pending: ReturnType<typeof setTimeout> | undefined;
   let inFlight: { manager: ExtensionContext["sessionManager"]; key: string | undefined; generation: number; done: Promise<void> } | undefined;
   let generation = 0;
+  let branch: ReturnType<typeof branchPoint> | undefined;
+  // undefined requests a full reconciliation; a map coalesces trusted exact file events.
+  let dirty: Map<string, ReadonlySet<string>> | undefined;
   let lifecycle = 0;
   let mounted = false;
   let stopped = true;
@@ -100,79 +117,121 @@ export function createProgressDashboard(pi: ExtensionAPI, dependencies: Dashboar
     }, 80);
     pending.unref();
   };
-  const invalidate = () => { generation++; schedule(); };
+  const invalidate = (file?: { directory: string; name: string } | "artifact") => {
+    if (!file) dirty = undefined;
+    else if (file !== "artifact" && dirty) {
+      const names = new Set([...(dirty.get(file.directory) ?? []), file.name]);
+      if (names.size > 256) dirty = undefined;
+      else dirty.set(file.directory, names);
+    }
+    generation++;
+    schedule();
+  };
+  const syncBranch = (manager: Manager, force = false) => {
+    const next = branchPoint(manager);
+    const previous = branch;
+    branch = next;
+    if (!previous) return;
+    if (!force && previous.manager === manager && previous.scope === next.scope) {
+      if (previous.leaf === next.leaf) return;
+      if (next.scope && extendsWithoutProgress(manager, previous.leaf, next.leaf)) {
+        if (projection && projection.key === previous.key) projection.key = next.key;
+        if (inFlight?.manager === manager && inFlight.key === previous.key) inFlight.key = next.key;
+        return;
+      }
+    }
+    invalidate();
+  };
   const observe = (targets: ProgressWatch[]) => {
-    const desired = new Map<string, Set<ProgressWatch["filename"]>>();
+    const desired = new Map<string, ProgressWatch[]>();
     let covered = targets.length > 0;
-    for (const { directory, filename } of targets) {
+    for (const target of targets) {
+      const { directory } = target;
       if (!desired.has(directory)) {
         if (desired.size >= 32) { covered = false; continue; }
-        desired.set(directory, new Set());
+        desired.set(directory, []);
       }
-      desired.get(directory)!.add(filename);
+      desired.get(directory)!.push(target);
     }
     for (const directory of watchers.keys()) {
       if (!desired.has(directory)) closeWatch(directory);
     }
-    const filterKey = (filter: ProgressWatch["filename"]) => typeof filter === "string" ? `:${filter}` : filter.toString();
+    const filterKey = ({ filename, artifact }: ProgressWatch) => typeof filename === "string" ? `${artifact ? "file" : "dir"}:${filename}` : filename.toString();
     let added = false;
-    for (const [directory, names] of desired) {
+    for (const [directory, filters] of desired) {
       const existing = watchers.get(directory);
       if (existing) {
-        const previous = new Set([...existing.names].map(filterKey));
-        if ([...names].some(name => !previous.has(filterKey(name)))) added = true;
-        existing.names = names;
+        const previous = new Set(existing.targets.map(filterKey));
+        if (filters.some(filter => !previous.has(filterKey(filter)))) added = true;
+        existing.targets = filters;
         continue;
       }
       try {
-        const watcher = (dependencies.watch ?? watch)(directory, (_event, filename) => {
+        const watcher = (dependencies.watch ?? watch)(directory, (event, filename) => {
           const entry = watchers.get(directory);
           if (entry?.watcher !== watcher) return;
           const name = filename?.toString();
           // Some platforms omit filenames. Reconcile conservatively in that case.
           if (!name) { invalidate(); return; }
-          for (const filter of entry.names) {
-            const matches = typeof filter === "string"
-              ? (process.platform === "win32" ? filter.toLowerCase() === name.toLowerCase() : filter === name)
-              : filter.test(name);
-            if (matches) { invalidate(); break; }
+          const matchesName = (candidate: string) => process.platform === "win32"
+            ? candidate.toLowerCase() === name.toLowerCase() : candidate === name;
+          if (event === "rename" && matchesName(basename(directory))) {
+            // A watcher can stay attached to the old inode after the directory is replaced.
+            closeWatch(directory);
+            if (projection) projection.covered = false;
+            invalidate();
+            return;
+          }
+          for (const { filename: filter, artifact } of entry.targets) {
+            const matches = typeof filter === "string" ? matchesName(filter) : filter.test(name);
+            if (matches) {
+              // Manifest/profile reads are always fresh; ancestor changes need full discovery.
+              invalidate(typeof filter !== "string" ? { directory, name } : artifact ? "artifact" : undefined);
+              break;
+            }
           }
         });
         const lost = () => {
           if (watchers.get(directory)?.watcher !== watcher) return;
           watchers.delete(directory);
           if (projection) projection.covered = false;
-          generation++;
+          invalidate();
         };
         watcher.on("close", lost);
         watcher.on("error", () => { lost(); watcher.close(); });
-        watchers.set(directory, { watcher, names });
+        watchers.set(directory, { watcher, targets: filters });
         added = true;
       } catch { covered = false; }
     }
     // Catch writes between discovery and installing a new watch or filter.
-    if (added && covered) invalidate();
-    else if (added) schedule();
+    if (added) invalidate();
     return covered;
   };
-  const refresh = (oneShot = false) => {
+  const refresh = (oneShot = false, forceFull = false) => {
     const reader = read;
     if (stopped || !context || (!options.enabled && !oneShot) || !reader) { paint(); return Promise.resolve(); }
-    clearPending();
     const manager = context.sessionManager;
-    const key = branchKey(manager);
-    const job = { manager, key, generation, done: Promise.resolve() };
+    syncBranch(manager);
+    clearPending();
+    const job = { manager, key: branch!.key, generation, done: Promise.resolve() };
+    const changes = !forceFull && options.enabled && currentProjection()?.covered && dirty ? new Map(dirty) : undefined;
     inFlight = job;
-    const current = () => inFlight === job && context?.sessionManager === manager && branchKey(manager) === key;
+    const current = () => {
+      if (inFlight !== job || context?.sessionManager !== manager) return false;
+      syncBranch(manager);
+      return branch!.key === job.key;
+    };
     job.done = (async () => {
       try {
-        const next = await reader(manager);
+        const next = await reader(manager, changes);
         if (!current()) return;
         const covered = options.enabled && observe(next.watches);
-        projection = { key, view: next.view, exportable: !!key, generation: job.generation, covered };
+        projection = { key: job.key, view: next.view, exportable: !!job.key, generation: job.generation, covered };
+        if (generation === job.generation) dirty = covered ? new Map() : undefined;
       } catch {
         if (!current()) return;
-        projection = { key, view: { ...empty, notice: "Progress data unavailable; no completion inferred.", incomplete: true },
+        dirty = undefined;
+        projection = { key: job.key, view: { ...empty, notice: "Progress data unavailable; no completion inferred.", incomplete: true },
           exportable: false, generation: job.generation, covered: false };
         clearWatchers();
       } finally {
@@ -198,6 +257,8 @@ export function createProgressDashboard(pi: ExtensionAPI, dependencies: Dashboar
     requestRender = undefined;
     read = undefined;
     projection = undefined;
+    branch = undefined;
+    dirty = undefined;
   };
   const command: Parameters<ExtensionAPI["registerCommand"]>[1] = {
     description: `Show/export plan and agent progress without model calls: ${actionList}`,
@@ -211,6 +272,7 @@ export function createProgressDashboard(pi: ExtensionAPI, dependencies: Dashboar
       if (!action) {
         ctx.ui.notify(`Usage: /clear-progress [${actionList}]`, "warning"); return;
       }
+      syncBranch(ctx.sessionManager);
       if (action === "export") {
         const manager = ctx.sessionManager;
         const key = branchKey(manager);
@@ -238,6 +300,8 @@ export function createProgressDashboard(pi: ExtensionAPI, dependencies: Dashboar
         lifecycle++;
         inFlight = undefined;
         clearWatchers();
+        dirty = undefined;
+        if (projection) projection.covered = false;
         paint();
         requestRender?.();
         return;
@@ -245,7 +309,7 @@ export function createProgressDashboard(pi: ExtensionAPI, dependencies: Dashboar
       if (action === "compact" || action === "refresh") {
         options.enabled = true;
         read ??= readFactory();
-        await refresh();
+        await refresh(false, true);
         return;
       }
       if (typeof ctx.ui.custom === "function") {
@@ -325,7 +389,7 @@ export function createProgressDashboard(pi: ExtensionAPI, dependencies: Dashboar
       if (options.enabled) read = readFactory();
       return refresh();
     },
-    update(ctx: ExtensionContext) { if (!stopped) { context = ctx; invalidate(); } },
+    update(ctx: ExtensionContext, force = false) { if (!stopped) { context = ctx; syncBranch(ctx.sessionManager, force); } },
     stop,
   };
 }

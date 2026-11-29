@@ -7,15 +7,19 @@ import { join } from "node:path";
 import { createProgressDashboard, PROGRESS_WIDGET } from "../progress.ts";
 import { defaultProgress, parseSettings } from "../config.ts";
 import { renderProgress, type ProgressView } from "../progress-view.ts";
+import type { ProgressChanges, ProgressWatch } from "../progress-data.ts";
 
 function harness() {
   const commands = new Map<string, any>();
   let reads = 0, paints = 0, renders = 0, reports = 0;
   let leaf: string | null = "branch-a";
+  const entries = new Map<string, Record<string, unknown>>();
+  const requests: (ProgressChanges | undefined)[] = [];
   let blocker: Promise<void> | undefined;
   let widget: any;
   let mode = "tui";
   let directories = ["/scope/history"];
+  let extraTargets: ProgressWatch[] = [];
   let view: ProgressView = { title: "Demo", tasks: [{ id: "T1", title: "Feature", status: "pending", runs: [] }], unassigned: [] };
   let broken = false;
   let unavailableDirectory: string | undefined;
@@ -23,7 +27,7 @@ function harness() {
   const watches: { path: string; callback: Function; closed: boolean; emitter: EventEmitter }[] = [];
   const ctx: any = { get mode() { return mode; }, hasUI: true, sessionManager: {
     getSessionDir: () => "/scope", getSessionFile: () => "/scope/session-test.jsonl",
-    getHeader: () => ({ id: "session-test" }), getLeafId: () => leaf,
+    getHeader: () => ({ id: "session-test" }), getLeafId: () => leaf, getEntry: (id: string) => entries.get(id),
   }, ui: {
     setWidget(key: string, factory: any) {
       if (key !== PROGRESS_WIDGET) {
@@ -38,9 +42,10 @@ function harness() {
     notify() {},
   } };
   const dashboard = createProgressDashboard({ registerCommand: (key: string, command: any) => commands.set(key, command) } as any, {
-    createReader: () => async () => {
+    createReader: () => async (_manager, changes) => {
+      requests.push(changes);
       reads++;
-      const snapshot = { view, watches: directories.map(directory => ({ directory, filename: /^[a-f0-9]{64}\.json$/ })) };
+      const snapshot = { view, watches: [...directories.map(directory => ({ directory, filename: /^[a-f0-9]{64}\.json$/ })), ...extraTargets] };
       const waiting = blocker;
       blocker = undefined;
       if (waiting) await waiting;
@@ -61,6 +66,8 @@ function harness() {
     rendered: () => widget?.render(100).join("\n"), reads: () => reads, paints: () => paints, renders: () => renders,
     setView: (next: ProgressView) => { view = next; }, setDirectories: (next: string[]) => { directories = next; },
     setMode: (next: string) => { mode = next; }, fail: () => { broken = true; }, setLeaf: (next: string) => { leaf = next; },
+    requests, append: (id: string, entry: Record<string, unknown>) => { entries.set(id, { id, parentId: leaf, ...entry }); leaf = id; },
+    setExtraTargets: (targets: ProgressWatch[]) => { extraTargets = targets; },
     reports: () => reports, delayNextRead: () => { const deferred = Promise.withResolvers<void>(); blocker = deferred.promise; return deferred.resolve; },
     loseWatch: (index: number) => {
       unavailableDirectory = watches[index].path;
@@ -165,7 +172,7 @@ test("widget summarizes top-level assignments without nested runtime cards", asy
     ] }], unassigned: [] });
     await h.command("refresh");
     const rows = h.rendered().split("\n").slice(1, -2).map((line: string) => line.slice(2, -2).trimEnd());
-    assert.match(h.rendered(), /Main Agent ─+ 󰄬 2\/2 · 󱙺 2/);
+    assert.match(h.rendered(), /Main Agent ─+ 󰗡 2\/2 · 󱙺 2/);
     assert.equal(rows[0].trim(), "");
     assert.equal(rows.length, 5);
     assert.match(rows[1], /Implement Feature · completed · T1: in_review/);
@@ -187,7 +194,7 @@ test("Solo stays unmounted until observed runs arrive, and removes the panel whe
       task: "Saved task", status: "SAVED", children: [] }] });
     h.watches[0].callback("change", null);
     await new Promise(resolve => setTimeout(resolve, 120));
-    assert.match(h.rendered(), /Main Agent ─+ 󰄬/);
+    assert.match(h.rendered(), /Main Agent ─+ 󰗡/);
     assert.match(h.rendered(), /󰋼 Implement · saved/);
     assert.match(h.rendered(), /clear-progress expand/);
     h.setView({ title: "Solo again", tasks: [], unassigned: [] });
@@ -341,6 +348,60 @@ test("file/native refresh bursts coalesce and pending work is cancelled on shutd
   assert.equal(h.reads(), initial + 1);
 });
 
+test("ordinary branch appends preserve the dashboard without disk reads; evidence and rewinds reconcile", async () => {
+  const h = harness();
+  try {
+    h.setView(savedRun("Original evidence"));
+    await h.start();
+    await h.command("refresh");
+    const original = h.rendered();
+    const before = h.reads();
+    assert.match(original, /Original evidence/);
+    h.append("user", { type: "message", message: { role: "user" } });
+    h.append("ordinary-tool", { type: "message", message: { role: "toolResult" } });
+    h.dashboard.update(h.ctx);
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.equal(h.rendered(), original);
+    assert.equal(h.reads(), before);
+    h.setView(savedRun("Updated plan evidence"));
+    h.append("plan", { type: "custom", customType: "pi-subagents-plan/v1" });
+    h.append("assistant", { type: "message", message: { role: "assistant" } });
+    h.dashboard.update(h.ctx);
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.match(h.rendered(), /Updated plan evidence/);
+    assert.equal(h.reads(), before + 1);
+    assert.equal(h.requests.at(-1), undefined);
+    h.setLeaf("user");
+    h.setView(savedRun("Branch evidence"));
+    h.dashboard.update(h.ctx);
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.match(h.rendered(), /Branch evidence/);
+    assert.equal(h.reads(), before + 2);
+    assert.equal(h.requests.at(-1), undefined);
+  } finally { h.dashboard.stop(); }
+});
+
+test("harmless appends during a file refresh do not discard the new snapshot", async () => {
+  const h = harness();
+  try {
+    await h.start();
+    await h.command("refresh");
+    const before = h.reads();
+    const release = h.delayNextRead();
+    h.setView(savedRun("Newly observed"));
+    h.watches[0].callback("rename", eventFilename);
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.equal(h.reads(), before + 1);
+    assert.deepEqual(h.requests.at(-1), new Map([["/scope/history", new Set([eventFilename])]]));
+    h.append("assistant", { type: "message", message: { role: "assistant" } });
+    h.dashboard.update(h.ctx);
+    release();
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.match(h.rendered(), /Newly observed/);
+    assert.equal(h.reads(), before + 1);
+  } finally { h.dashboard.stop(); }
+});
+
 test("non-TUI and empty sessions remain untouched; manual view can show empty state", async () => {
   const h = harness();
   h.setMode("rpc"); await h.start();
@@ -416,19 +477,23 @@ test("full view shows up to 100 run cards without raising the expanded summary l
     await h.command("refresh"); // Reconcile after watch installation before checking cache reuse.
     const compact = h.rendered();
     const reads = h.reads();
-    let last = "";
+    let first = "", last = "";
     h.ctx.ui.custom = async (factory: any, options: { overlay: boolean }) => {
       assert.equal(options.overlay, true);
       const component = factory({ terminal: { rows: 24 }, requestRender() {} },
         { fg: (_: string, line: string) => line }, { matches: () => false }, () => {});
-      assert.ok(component.render(80).length <= 16);
+      const top = component.render(80);
+      assert.ok(top.length <= 16);
+      first = top.join("\n");
       component.handleInput("\x1b[F"); // End
       last = component.render(80).join("\n");
       assert.match(last, /Esc close/);
     };
     await h.command("expand");
-    assert.match(last, /Run 20 · saved/);
-    assert.doesNotMatch(last, /Run 21 · saved/);
+    assert.match(first, /Run 82 · saved/);
+    assert.doesNotMatch(first, /Run 81 · saved/);
+    assert.match(last, /Run 101 · saved/);
+    assert.match(last, /81 rows hidden \(limit\)/);
     assert.equal(h.rendered(), compact);
     await h.command("full");
     assert.match(last, /worker: Run 100\b/);
@@ -485,6 +550,7 @@ for (const enabled of [false, true]) test(`export rejects the old leaf (${enable
     assert.equal(h.reads(), reads);
     assert.deepEqual(await readdir(root), []);
     await h.command("refresh");
+    await h.command("refresh"); // Finish watch reconciliation if the panel was off.
     const refreshed = h.reads();
     await h.command("export");
     assert.equal(h.reads(), refreshed);
@@ -511,9 +577,32 @@ test("watch events are filtered by exact filenames, with a fallback for missing 
     callback("change", null);
     await new Promise(resolve => setTimeout(resolve, 120));
     assert.equal(h.reads(), count + 1);
+    assert.equal(h.requests.at(-1), undefined); // The unnamed event supersedes the exact filename.
     callback("rename", null);
     await new Promise(resolve => setTimeout(resolve, 120));
     assert.equal(h.reads(), count + 2);
+  } finally { h.dashboard.stop(); }
+});
+
+test("known artifacts can refresh alongside batched history paths, but ancestor changes reconcile", async () => {
+  const h = harness();
+  h.setExtraTargets([{ directory: "/scope/runtime", filename: "manifest.json", artifact: true },
+    { directory: "/scope", filename: "new-history" }]);
+  const other = `${"b".repeat(64)}.json`;
+  try {
+    await h.start();
+    await h.command("refresh");
+    const before = h.reads();
+    h.watches[0].callback("change", eventFilename);
+    h.watches[1].callback("rename", "manifest.json");
+    h.watches[0].callback("rename", other);
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.equal(h.reads(), before + 1);
+    assert.deepEqual(h.requests.at(-1), new Map([["/scope/history", new Set([eventFilename, other])]]));
+    h.watches[2].callback("rename", "new-history");
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.equal(h.reads(), before + 2);
+    assert.equal(h.requests.at(-1), undefined);
   } finally { h.dashboard.stop(); }
 });
 

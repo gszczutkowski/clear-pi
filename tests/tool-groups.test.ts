@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { AssistantMessageComponent, CustomMessageComponent, initTheme, SkillInvocationMessageComponent, ToolExecutionComponent, UserMessageComponent, type Theme } from "@earendil-works/pi-coding-agent";
+import { AssistantMessageComponent, CustomMessageComponent, getMarkdownTheme, initTheme, SkillInvocationMessageComponent, ToolExecutionComponent, UserMessageComponent, type Theme } from "@earendil-works/pi-coding-agent";
 import { Container, foregroundAnsi, getCapabilities, getTerminalColorMode, parseColor, setCapabilities, stripTerminalSequences, Text, visibleWidth, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { mountToolGroups } from "../tool-groups.ts";
 import { parseSettings, type Settings, type TranscriptIcons } from "../config.ts";
@@ -48,6 +48,119 @@ function setup(arrowTheme = theme) {
   return { chat, ui, tui, mount, setGlobal, tool, assistant, render, mouse };
 }
 const headings = (lines: string[]) => lines.filter((line) => /^[▸▾]/u.test(line));
+
+test("copy icons change independently and survive cached fragments and resizing", async () => {
+  const { chat, tui, assistant, render, mouse } = setup();
+  const copied: string[] = [];
+  const cleanup = mountToolGroups(tui, theme, () => false, parseSettings(undefined).frames,
+    undefined, undefined, undefined, async text => { copied.push(text); });
+  chat.addChild(new UserMessageComponent("First prompt"));
+  assistant("First answer");
+  const unrelatedPrompt = new UserMessageComponent("Unrelated prompt");
+  chat.addChild(unrelatedPrompt);
+  const unrelatedAnswer = assistant("Unrelated answer");
+  chat.addChild(new UserMessageComponent("Next prompt"));
+  assistant("Next answer");
+  render(); // Populate both historical caches before observing the copy repaint.
+  const promptRenders = trackRenders(unrelatedPrompt), answerRenders = trackRenders(unrelatedAnswer);
+  const clickTitle = (title: string) => {
+    const y = render().findIndex(line => line.includes(title));
+    assert.equal(mouse(y, { x: visibleWidth(`╭─ ${title} `) })?.handled, true);
+  };
+  clickTitle("User prompt");
+  assert.match(render().join("\n"), /User prompt \u{f018f}/u);
+  await Promise.resolve();
+  assert.match(render().join("\n"), /User prompt \uf42e/);
+  assert.match(render().join("\n"), /Agent answer \u{f018f}/u);
+  clickTitle("Agent answer");
+  await Promise.resolve();
+  assert.match(render().join("\n"), /Agent answer \uf42e/);
+  assert.deepEqual([promptRenders(), answerRenders()], [0, 0], "copy keeps unrelated historical fragments cached");
+  assert.match(render(60).join("\n"), /User prompt \uf42e/);
+  assert.match(render().join("\n"), /Agent answer \uf42e/);
+  assert.equal(copied.length, 2);
+  assert.ok(copied[0].includes("First prompt"));
+  assert.ok(copied[1].includes("First answer"));
+  cleanup();
+});
+
+test("copy preserves code indentation with or without Pi output padding", async () => {
+  const { chat, tui, render, mouse } = setup();
+  const copied: string[] = [];
+  const cleanup = mountToolGroups(tui, theme, () => false, parseSettings(undefined).frames,
+    undefined, undefined, undefined, async text => { copied.push(text); });
+  const source = "```py\nif True:\n print(1)\n```";
+  const markdownTheme = { ...getMarkdownTheme(), codeBlockIndent: "" };
+  const prompt = new UserMessageComponent(source, markdownTheme, 0);
+  const answer = new AssistantMessageComponent(undefined, false, markdownTheme, undefined, 0);
+  answer.updateContent({ content: [{ type: "text", text: source }], stopReason: "stop" } as Parameters<typeof answer.updateContent>[0]);
+  chat.addChild(prompt);
+  chat.addChild(answer);
+  chat.addChild(new UserMessageComponent("Next prompt")); // Exercise cached historical frames.
+  try {
+    for (const padding of [0, 1]) {
+      prompt.setOutputPad(padding);
+      answer.setOutputPad(padding);
+      for (const title of ["User prompt", "Agent answer"]) {
+        const y = render().findIndex(line => line.includes(title));
+        assert.equal(mouse(y, { x: visibleWidth(`╭─ ${title} `) })?.handled, true);
+        await Promise.resolve();
+      }
+    }
+    assert.deepEqual(copied, [source, source, source, source]);
+  } finally { cleanup(); }
+});
+
+test("failed clipboard writes leave a retryable icon and report the error", async () => {
+  const { chat, tui, render, mouse } = setup();
+  let errors = 0;
+  const attempts: { resolve: () => void; reject: (error: Error) => void }[] = [];
+  const cleanup = mountToolGroups(tui, theme, () => false, parseSettings(undefined).frames,
+    undefined, undefined, undefined, () => new Promise<void>((resolve, reject) => attempts.push({ resolve, reject })),
+    () => { errors++; });
+  try {
+    chat.addChild(new UserMessageComponent("Prompt"));
+    const click = () => {
+      const y = render().findIndex(line => line.includes("User prompt"));
+      assert.equal(mouse(y, { x: visibleWidth("╭─ User prompt ") })?.handled, true);
+    };
+    click();
+    click(); // Don't send overlapping writes for the same frame.
+    assert.equal(attempts.length, 1);
+    attempts[0].reject(new Error("clipboard unavailable"));
+    await Promise.resolve();
+    assert.equal(errors, 1);
+    assert.match(render().join("\n"), /User prompt \u{f018f}/u);
+    click();
+    attempts[1].resolve();
+    await Promise.resolve();
+    assert.match(render().join("\n"), /User prompt \uf42e/);
+    click();
+    attempts[2].reject(new Error("clipboard unavailable again"));
+    await Promise.resolve();
+    assert.equal(errors, 2);
+    assert.match(render().join("\n"), /User prompt \u{f018f}/u);
+  } finally { cleanup(); }
+});
+
+test("framed activity removes blank rows and maps clicks back to native rows", () => {
+  const { mount, assistant, tool, render, mouse } = setup();
+  assistant("First paragraph\n\nSecond paragraph");
+  tool("read", { path: "fixture.ts" });
+  const cleanup = mount(parseSettings(undefined).frames);
+  const lines = render();
+  const top = lines.findIndex(line => line.includes("Agent activity"));
+  const bottom = lines.findIndex((line, index) => index > top && line.includes("╰"));
+  assert.ok(top >= 0 && bottom > top);
+  const body = lines.slice(top + 1, bottom);
+  assert.ok(body.some(line => line.includes("First paragraph")));
+  assert.ok(body.some(line => line.includes("Second paragraph")));
+  assert.ok(body.every(line => line.replace(/[│ ]/g, "").length > 0));
+  const title = lines.findIndex(line => line.includes("First paragraph"));
+  assert.equal(mouse(title, { x: 2 })?.handled, true);
+  assert.ok(render().some(line => line.includes("fixture.ts")));
+  cleanup();
+});
 
 test("messages share activity in order and expand independently from ordinary tools", () => {
   const { chat, mount, assistant, tool, render, mouse, setGlobal } = setup();
@@ -357,7 +470,7 @@ test("frames prompt, grouped activity, and answer; preserves mouse coordinates",
   assistant("Second answer");
   const lines = render();
   assert.deepEqual(lines.filter((line) => line.startsWith("╭")).map((line) => line.match(/^╭─ (.*?) ─/)?.[1]),
-    ["User prompt", "Agent activity", "Agent answer", "User prompt", "Agent answer"]);
+    ["User prompt \u{f018f}", "Agent activity", "Agent answer \u{f018f}", "User prompt \u{f018f}", "Agent answer \u{f018f}"]);
   assert.match(lines.join("\n"), /User prompt[\s\S]*Check the project[\s\S]*Agent activity[\s\S]*▸ Running checks[\s\S]*One last check[\s\S]*Agent answer[\s\S]*Everything passed/);
   const rendered = ui.render(width).filter((line) => stripTerminalSequences(line).startsWith("╭"));
   assert.equal(new Set(rendered.slice(0, 3).map((line) => line.split("╭")[0])).size, 3);
@@ -473,6 +586,40 @@ test("completed framed fragments reuse lines at one width while the active turn 
   assert.doesNotMatch(render(36).join("\n"), /Historical thinking/);
   assert.ok(historyRenders() > afterResize);
   cleanup();
+});
+
+test("collapsed historical exchanges reuse the run while refreshing status, content and local expansion", () => {
+  const { chat, mount, assistant, tool, render, mouse } = setup();
+  chat.addChild(new UserMessageComponent("Historic prompt"));
+  const count = trackRenders(assistant("Historic work"));
+  const outgoing = tool("subagent_send", { name: "Worker", message: "Initial update" });
+  const report = new CustomMessageComponent({ role: "custom", customType: "subagent_result", display: true,
+    timestamp: 0, content: "Report summary\nHidden report body", details: { name: "Worker" } });
+  chat.addChild(report);
+  assistant("Completed answer");
+  chat.addChild(new UserMessageComponent("Active prompt"));
+  const cleanup = mount(parseSettings(undefined).frames);
+  try {
+    const first = render();
+    assert.match(first.join("\n"), /Initial update \[pending\]/);
+    const initial = count();
+    assert.deepEqual(render(), first);
+    assert.equal(count(), initial);
+    outgoing.updateArgs({ name: "Worker", message: "Updated dispatch" });
+    outgoing.updateResult({ content: [{ type: "text", text: "Failed" }], isError: true });
+    const updated = render().join("\n");
+    assert.match(updated, /Updated dispatch \[failed\]/);
+    assert.doesNotMatch(updated, /Hidden report body/);
+    assert.ok(count() > initial);
+    const title = () => render().findIndex(line => line.includes("Report summary"));
+    assert.equal(mouse(title(), { x: 2 })?.handled, true);
+    assert.match(render().join("\n"), /Hidden report body/);
+    assert.equal(mouse(title(), { x: 2 })?.handled, true);
+    assert.doesNotMatch(render().join("\n"), /Hidden report body/);
+    const cached = count();
+    render();
+    assert.equal(count(), cached);
+  } finally { cleanup(); }
 });
 
 test("cached historical tool groups refresh theme and expansion and route mouse to native rows", () => {

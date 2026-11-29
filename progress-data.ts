@@ -1,6 +1,7 @@
 import { lstat, open, opendir, realpath, stat } from "node:fs/promises";
 import { constants, type BigIntStats } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { ProgressRun, ProgressTask, ProgressView } from "./progress-view.ts";
 
 type RecordData = Record<string, any>;
@@ -27,8 +28,18 @@ const eventName = /^[a-f0-9]{64}\.json$/;
 const kinds = ["assignment", "result", "ping", "continuation", "failure", "state", "decision"];
 const BATCH = 32;
 
-export interface ProgressWatch { directory: string; filename: string | RegExp }
+export interface ProgressWatch { directory: string; filename: string | RegExp; artifact?: true }
 export interface ProgressSnapshot { view: ProgressView; watches: ProgressWatch[] }
+/** Exact history filenames from a continuously observed snapshot. Omit to reconcile all files. */
+export type ProgressChanges = ReadonlyMap<string, ReadonlySet<string>>;
+
+export function isProgressEntry(entry: SessionEntry): boolean {
+  if (entry.type === "custom") return typeof entry.customType === "string" && (
+    entry.customType.startsWith("pi-subagents-plan/") ||
+    ["subagent-custody", "subagent-assignment", "subagent-lineage-assignment/v1"].includes(entry.customType));
+  const message = entry.type === "custom_message" ? entry : entry.type === "message" ? entry.message : undefined;
+  return !!message && "customType" in message && (message.customType === "subagent_result" || message.customType === "subagent_ping");
+}
 
 function sameFile(a: BigIntStats, b: BigIntStats): boolean {
   return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
@@ -54,18 +65,20 @@ async function json(path: string, max: number, observed?: BigIntStats): Promise<
   } finally { await file.close(); }
 }
 
-type CachedEvent = { info: BigIntStats; event: RecordData };
+type CachedEvent = { info: BigIntStats; event: RecordData; time: number };
+type Catalog = { info: BigIntStats; files: Map<string, CachedEvent> };
 
-/** Cache parsed, structurally valid events; branch authority and paths are checked anew per read. */
+/** Recheck paths and branch authority, even when reusing an observed file catalog. */
 export function createProgressReader(load = json) {
   let events = new Map<string, CachedEvent>();
+  let catalogs = new Map<string, Catalog>();
   let generation = 0;
-  return async (manager: Manager): Promise<ProgressSnapshot> => {
+  return async (manager: Manager, changes?: ProgressChanges): Promise<ProgressSnapshot> => {
     const revision = ++generation;
-    const previous = events;
     const next = new Map<string, CachedEvent>();
-    const snapshot = await project(manager, previous, next, load);
-    if (revision === generation) events = next;
+    const nextCatalogs = new Map<string, Catalog>();
+    const snapshot = await project(manager, events, next, catalogs, nextCatalogs, load, changes);
+    if (revision === generation) { events = next; catalogs = nextCatalogs; }
     return snapshot;
   };
 }
@@ -96,9 +109,10 @@ function excerpt(value: string | undefined, max: number): string | undefined {
 }
 
 /** Read-only, same-user snapshot adapter. Saved evidence never establishes liveness or acceptance. */
-async function project(manager: Manager, previous: Map<string, CachedEvent>, next: Map<string, CachedEvent>, load: typeof json): Promise<ProgressSnapshot> {
+async function project(manager: Manager, previous: Map<string, CachedEvent>, next: Map<string, CachedEvent>,
+  catalogs: Map<string, Catalog>, nextCatalogs: Map<string, Catalog>, load: typeof json, changes?: ProgressChanges): Promise<ProgressSnapshot> {
   const notices = new Set<string>();
-  const targets = new Map<string, Set<ProgressWatch["filename"]>>();
+  const targets = new Map<string, ProgressWatch>();
   // Canonical paths may change (including symlink replacements); never keep these across snapshots.
   const paths = new Map<string, Promise<string>>();
   const canonical = (path: string): Promise<string> => {
@@ -110,12 +124,22 @@ async function project(manager: Manager, previous: Map<string, CachedEvent>, nex
     return paths.get(path)!;
   };
   const identity = async (i: Identity) => JSON.stringify([i.sessionId, await canonical(i.sessionFile)]);
-  const scope = async (l: Lineage) => {
-    const root = JSON.stringify([await identity(l.root), await canonical(l.eventDirectory)]);
-    return { root, key: JSON.stringify([root, l.rootAssignmentId, l.rootCheckpoint, l.rootBranchToken]) };
+  type Scope = { root: string; key: string };
+  const scopeCache = new Map<string, Promise<Scope>>();
+  const scope = (l: Lineage) => {
+    const raw = JSON.stringify([l.root.sessionId, l.root.sessionFile, l.eventDirectory, l.rootAssignmentId, l.rootCheckpoint, l.rootBranchToken]);
+    let cached = scopeCache.get(raw);
+    if (!cached) {
+      cached = (async () => {
+        const root = JSON.stringify([await identity(l.root), await canonical(l.eventDirectory)]);
+        return { root, key: JSON.stringify([root, l.rootAssignmentId, l.rootCheckpoint, l.rootBranchToken]) };
+      })();
+      scopeCache.set(raw, cached);
+    }
+    return cached;
   };
-  const provenance = async (l: Lineage) => {
-    const [{ key }, parent, child] = await Promise.all([scope(l), identity(l.parent), identity(l.child)]);
+  const provenance = async (l: Lineage, knownScope?: Scope) => {
+    const [{ key }, parent, child] = await Promise.all([knownScope ?? scope(l), identity(l.parent), identity(l.child)]);
     return { scope: key, parent, child, key: JSON.stringify([key, parent, child]) };
   };
   const view: ProgressView = { title: null, tasks: [], unassigned: [] };
@@ -141,8 +165,10 @@ async function project(manager: Manager, previous: Map<string, CachedEvent>, nex
       let child = target;
       if (path !== target) while (dirname(child) !== path) child = dirname(child);
       const name = path === target ? filename : basename(child);
-      if (!targets.has(path)) targets.set(path, new Set());
-      targets.get(path)!.add(name);
+      const artifact = path === target && typeof name === "string";
+      const key = JSON.stringify([path, typeof name, String(name)]);
+      // Directory discovery must win if the same target is also needed as an ancestor.
+      if (!artifact || !targets.has(key)) targets.set(key, { directory: path, filename: name, ...(artifact ? { artifact: true } : {}) });
     } catch { incomplete(); }
   }
   async function optional(path: string, max = MAX_FILE): Promise<any> {
@@ -266,45 +292,91 @@ async function project(manager: Manager, previous: Map<string, CachedEvent>, nex
     // No manifest references grant history access: only native active-branch anchors do.
     const events = new Map<string, { data: RecordData; key: Provenance; time: number }>();
     let scanned = 0;
+    let catalogSize = 0;
     for (const [directory, { keys, roots }] of scopes) {
       await watch(directory, eventName);
-      const batch: string[] = [];
-      const gather = async () => {
-        const candidates = await Promise.all(batch.splice(0).map(async name => {
+      const prior = catalogs.get(directory);
+      const loadEvent = async (name: string): Promise<CachedEvent> => {
+        if (!eventName.test(name)) throw new Error("Invalid history filename");
+        const path = join(directory, name);
+        const info = await lstat(path, { bigint: true });
+        if (!info.isFile() || info.size > 24576) throw new Error("Invalid history file");
+        const cached = prior?.files.get(name) ?? previous.get(path);
+        if (cached && sameFile(cached.info, info)) return cached;
+        const data = await load(path, 24576, info);
+        if (!object(data) || data.version !== 1 || name !== `${data.id}.json` || !string(data.runId) || !isLineage(data.lineage)
+          || !kinds.includes(data.kind) || typeof data.summary !== "string" || Buffer.byteLength(data.summary, "utf8") > 320
+          || !string(data.timestamp) || !Array.isArray(data.refs) || data.refs.length > 4 || !data.refs.every(string)) throw new Error("Invalid history event");
+        const time = Date.parse(data.timestamp);
+        if (!Number.isFinite(time)) throw new Error("Invalid history date");
+        return { info, event: data, time };
+      };
+      const consume = async (batch: [string, CachedEvent][]) => {
+        const candidates = await Promise.all(batch.map(async ([name, item]) => {
+          const data = item.event;
           try {
-            const path = join(directory, name);
-            const info = await lstat(path, { bigint: true });
-            if (!info.isFile() || info.size > 24576) throw new Error("Invalid history file");
-            const cached = previous.get(path);
-            const data = cached && sameFile(cached.info, info) ? cached.event : await load(path, 24576, info);
-            if (!object(data) || data.version !== 1 || name !== `${data.id}.json` || !string(data.runId) || !isLineage(data.lineage)
-              || !kinds.includes(data.kind) || typeof data.summary !== "string" || Buffer.byteLength(data.summary, "utf8") > 320
-              || !string(data.timestamp) || !Number.isFinite(Date.parse(data.timestamp))
-              || !Array.isArray(data.refs) || data.refs.length > 4 || !data.refs.every(string)) throw new Error("Invalid history event");
-            // Sibling assignments and inactive branches share the root history directory.
-            // Ignore those records without granting custody, even on cache hits.
+            // Sibling scopes share the root history; never grant authority through the cache.
             const eventScope = await scope(data.lineage);
             if (!roots.has(eventScope.root)) throw new Error("History root or directory mismatch");
-            if (!keys.has(eventScope.key)) return undefined;
-            const key = await provenance(data.lineage);
-            return { path, info, data, key, time: Date.parse(data.timestamp) };
-          } catch { incomplete(); return undefined; }
+            if (!keys.has(eventScope.key)) return;
+            const key = await provenance(data.lineage, eventScope);
+            return { name, item, data, key, time: item.time };
+          } catch { incomplete(); }
         }));
-        for (const item of candidates) if (item) {
-          if (events.size >= MAX_EVENTS && !events.has(item.data.id)) { incomplete(); break; }
-          events.set(item.data.id, item);
-          next.set(item.path, { info: item.info, event: item.data });
+        for (const candidate of candidates) if (candidate) {
+          if (events.size >= MAX_EVENTS && !events.has(candidate.data.id)) { incomplete(); break; }
+          events.set(candidate.data.id, candidate);
+          next.set(join(directory, candidate.name), candidate.item);
         }
       };
-      try {
-        for await (const item of await opendir(directory, { bufferSize: BATCH })) {
-          if (++scanned > MAX_ENTRIES || events.size >= MAX_EVENTS) { incomplete(); break; }
-          if (!item.isFile() || !eventName.test(item.name)) { incomplete(); continue; }
-          batch.push(item.name);
-          if (batch.length === BATCH) await gather();
-        }
-        if (batch.length) await gather();
-      } catch { incomplete(); }
+      const before = await stat(directory, { bigint: true }).catch(() => undefined);
+      let files = new Map<string, CachedEvent>();
+      let complete = !!before?.isDirectory();
+      const dirty = changes?.get(directory);
+      let incremental = !!(changes && prior && before?.isDirectory() && before.dev === prior.info.dev && before.ino === prior.info.ino);
+      if (incremental && prior) {
+        files = new Map(prior.files);
+        // Exact rename may be a creation, replacement or deletion (including atomic writes).
+        try {
+          for (const name of dirty ?? []) {
+            try { files.set(name, await loadEvent(name)); }
+            catch (error) { if (missing(error)) files.delete(name); else throw error; }
+          }
+          if (scanned + files.size > MAX_ENTRIES || events.size + files.size > MAX_EVENTS) incremental = false;
+        } catch { incremental = false; }
+      }
+      if (incremental) {
+        scanned += files.size;
+        const entries = [...files];
+        for (let i = 0; i < entries.length; i += BATCH) await consume(entries.slice(i, i + BATCH));
+      } else {
+        files.clear();
+        const batch: string[] = [];
+        const gather = async () => {
+          const records = await Promise.all(batch.splice(0).map(async name => {
+            try { return [name, await loadEvent(name)] as [string, CachedEvent]; }
+            catch { incomplete(); complete = false; }
+          }));
+          const valid = records.filter(record => record !== undefined);
+          if (complete && catalogSize + files.size + valid.length <= MAX_EVENTS) {
+            for (const [name, item] of valid) files.set(name, item);
+          } else { complete = false; files.clear(); }
+          await consume(valid);
+        };
+        try {
+          for await (const item of await opendir(directory, { bufferSize: BATCH })) {
+            if (++scanned > MAX_ENTRIES || events.size >= MAX_EVENTS) { incomplete(); complete = false; break; }
+            if (!item.isFile() || !eventName.test(item.name)) { incomplete(); complete = false; continue; }
+            batch.push(item.name);
+            if (batch.length === BATCH) await gather();
+          }
+          if (batch.length) await gather();
+        } catch { incomplete(); complete = false; }
+      }
+      if (complete && before && catalogSize + files.size <= MAX_EVENTS) {
+        catalogSize += files.size;
+        nextCatalogs.set(directory, { info: before, files });
+      }
     }
     for (const { data: e, key, time } of [...events.values()].sort((a, b) => a.time - b.time || a.data.id.localeCompare(b.data.id))) {
       // Plan state/decision runIds may be task IDs: they are not run creation records.
@@ -415,6 +487,6 @@ async function project(manager: Manager, previous: Map<string, CachedEvent>, nex
     }
   } catch { incomplete(); notices.add("Progress evidence unavailable or incomplete"); }
   if (notices.size) view.notice = [...notices].join("; ");
-  const watches = [...targets].flatMap(([directory, names]) => [...names].map(filename => ({ directory, filename })));
+  const watches = [...targets.values()];
   return { view, watches };
 }

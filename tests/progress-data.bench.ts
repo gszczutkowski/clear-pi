@@ -43,17 +43,23 @@ for (const count of [100, 500, 2000]) {
     for (let start = 0; start < count; start += 32) {
       await Promise.all(Array.from({ length: Math.min(32, count - start) }, (_, i) => artifact(start + i)));
     }
-    const cold: number[] = [], changed: number[] = [], timer: number[] = [];
+    const cold: number[] = [], changed: number[] = [], reconciled: number[] = [], timer: number[] = [];
+    const filename = `${(2).toString(16).padStart(64, "0")}.json`;
+    const change = new Map([[eventDirectory, new Set([filename])]]);
     for (let i = -1; i < 7; i++) { // One discarded warm-up, seven samples with new in-process caches.
       const read = createProgressReader();
       const first = await measure(() => read(manager));
       assert.equal(first.result.view.unassigned[0].children.length, count / 2);
       const summary = `Changed event ${i}: ${"x".repeat(i + 2)}`;
       await artifact(2, summary);
-      const next = await measure(() => read(manager));
+      const next = await measure(() => read(manager, change));
       assert.equal(next.result.view.unassigned[0].children[0].summary, summary);
-      if (i >= 0) { cold.push(first.elapsed); changed.push(next.elapsed); timer.push(first.timer); }
+      await artifact(2, `${summary} (full)`);
+      const full = await measure(() => read(manager));
+      assert.equal(full.result.view.unassigned[0].children[0].summary, `${summary} (full)`);
+      assert.deepEqual(next.result.watches, full.result.watches);
+      if (i >= 0) { cold.push(first.elapsed); changed.push(next.elapsed); reconciled.push(full.elapsed); timer.push(first.timer); }
     }
-    console.log(`${count} events: first ${median(cold)} ms, one file changed ${median(changed)} ms, timer fired after ${median(timer)} ms during first read`);
+    console.log(`${count} events: first ${median(cold)} ms, one file changed ${median(changed)} ms (exact) / ${median(reconciled)} ms (full), timer fired after ${median(timer)} ms during first read`);
   } finally { await rm(dir, { recursive: true, force: true }); }
 }

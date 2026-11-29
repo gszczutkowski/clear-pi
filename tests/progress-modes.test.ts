@@ -31,7 +31,7 @@ test("agents have root summaries and flat full saved evidence cards", () => {
   const data = view(); const root = run(); root.children.push(run("reviewer"));
   data.tasks.push({ id: "T1", title: "Formal", status: "in_review", runs: [root] });
   const summary = renderProgress(data, 140, { compact: true }).join("\n");
-  assert.match(summary, /󰄬 1\/1 · 󱙺 2/); assert.match(summary, /\u{F17A9}/u);
+  assert.match(summary, /󰗡 1\/1 · 󱙺 2/); assert.match(summary, /\u{F17A9}/u);
   assert.doesNotMatch(summary, /reviewer/);
   const details = renderProgress(data, 140, { details: true }).join("\n");
   assert.match(details, /Formal task state · T1 Formal: in_review/);

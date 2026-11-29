@@ -55,7 +55,7 @@ function summaryBox(body: string[], width: number, counters: string): string[] {
 function deliveryStatus(status: string): StatusIcon {
   switch (status.trim().toUpperCase()) {
     case "RESULT REPORTED": return "completed";
-    case "FAILURE REPORTED": return "failed";
+    case "FAILURE REPORTED": return "infrastructure_error";
     case "HELP REQUESTED": return "help_requested";
     case "SAVED": return "saved";
     case "ASSIGNED": return "assigned";
@@ -146,7 +146,7 @@ function roleMark(node: Node, icons: ProgressIcons, problem: boolean): string {
   return problem ? pair.problem : pair.normal;
 }
 const hasProblem = (node: Node, outcome: ReturnType<typeof outcomeOf>) =>
-  node.delivery === "failed" || node.delivery === "help_requested" || (outcome !== undefined && outcome !== "complete");
+  node.delivery === "infrastructure_error" || node.delivery === "help_requested" || (outcome !== undefined && outcome !== "complete");
 function formalState(task: ProgressTask): string { return clean(task.status) || "unknown"; }
 function statusKey(key: string): StatusIcon {
   return Object.hasOwn(defaultProgressIcons.status, key) ? key as StatusIcon : "unknown";
@@ -160,8 +160,15 @@ function limitsNotice(report: PreparedProgress): string | undefined {
   return report.truncated ? "Run scan truncated; counts are a lower bound" :
     report.view.incomplete ? "Incomplete evidence; counts are a lower bound" : undefined;
 }
-function hiddenRows(count: number, heightLimited: boolean, noun = "row") {
-  return `… ${count} ${noun}${count === 1 ? "" : "s"} hidden${heightLimited ? " · expand / full" : " (limit) · full"}`;
+function hiddenRows(byHeight: number, byLimit: number) {
+  if (!byHeight) return `… ${byLimit} row${byLimit === 1 ? "" : "s"} hidden (limit) · full`;
+  return `… ${byHeight} older row${byHeight === 1 ? "" : "s"} hidden · expand / full${byLimit ? ` · ${byLimit} more (limit)` : ""}`;
+}
+
+function summaryBudget(eligible: number, total: number, slots: number, rowHeight: number, compact: boolean) {
+  // Reserve a whole line for the omission marker; never drop only a row's metadata.
+  const marker = eligible < total || eligible * rowHeight > slots;
+  return compact ? Math.min(eligible, Math.floor((slots - Number(marker)) / rowHeight)) : eligible;
 }
 
 interface SummaryRow { node: Node; group?: Group }
@@ -169,26 +176,24 @@ function agentsSummary(report: PreparedProgress, width: number, maxTasks: number
   const inner = inside(width);
   const warning = limitsNotice(report);
   const body = [warning ? fit(prefix(icons.info, warning), inner, "…") : ""];
-  const groups = report.tasks.slice(0, maxTasks);
-  const allowed = Math.min(maxRuns, groups.reduce((sum, group) => sum + group.tree.roots.length, report.unassigned.roots.length));
-  const slots = COMPACT_HEIGHT - (width >= 12 ? 2 : 1) - body.length;
-  // Reserve a whole line for the omission marker; never drop only a row's metadata.
-  const overflow = allowed * 2 > slots || allowed < report.roots;
-  const budget = compact ? Math.min(allowed, Math.floor((slots - Number(overflow)) / 2)) : allowed;
   const rows: SummaryRow[] = [];
-  const add = (tree: Tree, group?: Group) => {
-    for (const node of tree.roots) {
-      if (rows.length >= budget) return;
-      rows.push({ node, group });
-    }
+  const addLatest = (tree: Tree, group?: Group) => {
+    for (let i = tree.roots.length - 1; i >= 0 && rows.length < maxRuns; i--) rows.push({ node: tree.roots[i], group });
   };
-  for (const group of groups) {
-    if (rows.length >= budget) break;
-    add(group.tree, group);
+  // Choose the same latest eligible rows in both modes, preserving display order.
+  addLatest(report.unassigned);
+  for (let i = report.tasks.length - 1, selected = 0; i >= 0 && rows.length < maxRuns && selected < maxTasks; i--) {
+    const group = report.tasks[i];
+    if (!group.tree.roots.length) continue;
+    addLatest(group.tree, group);
+    selected++;
   }
-  if (rows.length < budget) add(report.unassigned);
-  const heightLimited = rows.length < allowed;
-  for (const { node, group } of rows) {
+  const slots = COMPACT_HEIGHT - (width >= 12 ? 2 : 1) - body.length;
+  const shown = summaryBudget(rows.length, report.roots, slots, 2, compact);
+  const byHeight = rows.length - shown, byLimit = report.roots - rows.length;
+  if (byHeight) body.push(fit(hiddenRows(byHeight, byLimit), inner, "…"));
+  for (let i = shown - 1; i >= 0; i--) {
+    const { node, group } = rows[i];
     const outcome = outcomeOf(node.run);
     const problem = hasProblem(node, outcome);
     const state = group ? ` · ${taskLabel(group.task, group.index)}: ${formalState(group.task)}` : "";
@@ -198,7 +203,7 @@ function agentsSummary(report: PreparedProgress, width: number, maxTasks: number
     body.push(fit(`${prefix(icons.status[node.delivery], fit(runName(node.run), nameWidth, "…"))}${suffix} · ${clean(node.run.summary) || "—"}`, inner, "…"),
       fit(`  ${prefix(icons.runtime, prefix(roleMark(node, icons, problem), runtimeFields(node.run, icons, false).join(" · ")))}`, inner, "…"));
   }
-  if (rows.length < report.roots) body.push(fit(hiddenRows(report.roots - rows.length, heightLimited), inner, "…"));
+  if (!byHeight && byLimit) body.push(fit(hiddenRows(0, byLimit), inner, "…"));
   const lower = report.truncated || report.view.incomplete ? "+" : "";
   return summaryBox(body, width, `${prefix(icons.status.completed, `${report.completedRoots}/${report.roots}${lower}`)} · ${prefix(icons.agents, `${report.count}${lower}`)}`);
 }
@@ -209,9 +214,13 @@ function coordinatedSummary(report: PreparedProgress, width: number, maxTasks: n
   const body = warning ? [fit(prefix(icons.info, warning), inner, "…")] : [];
   const total = report.tasks.length + report.unassigned.roots.length;
   const taskCount = Math.min(maxTasks, report.tasks.length);
-  const allowed = taskCount + Math.min(maxRuns, report.unassigned.roots.length);
+  const runCount = Math.min(maxRuns, report.unassigned.roots.length);
+  const allowed = taskCount + runCount;
   const slots = COMPACT_HEIGHT - (width >= 12 ? 2 : 1) - body.length;
-  const shown = compact && (allowed > slots || allowed < total) ? Math.min(allowed, slots - 1) : allowed;
+  const shown = summaryBudget(allowed, total, slots, 1, compact);
+  const byHeight = allowed - shown, byLimit = total - allowed;
+  const shownRuns = Math.min(runCount, shown);
+  const shownTasks = shown - shownRuns;
   const rows: { label: string; roles: string; summary: string }[] = [];
   function add(nodes: Node[], label: string, status: string, report?: string, truncated = false, start = 0, end = nodes.length) {
     const marks: string[] = [];
@@ -225,16 +234,18 @@ function coordinatedSummary(report: PreparedProgress, width: number, maxTasks: n
       roles: `⟦ ${marks.join(" ") || "—"}${truncated ? " +?" : end - start > maxMarks ? " …" : ""} ⟧`,
       summary: clean(report) || prefix(icons.info, "no coordinator text") });
   }
-  for (let i = 0; i < Math.min(taskCount, shown); i++) {
+  const taskStart = report.tasks.length - shownTasks;
+  for (let i = taskStart; i < taskStart + shownTasks; i++) {
     const { task, index, tree } = report.tasks[i];
     add(tree.ordered, `${taskLabel(task, index)} ${clean(task.title)}`, task.status, tree.feedback, tree.truncated);
   }
-  let start = 0;
-  for (let i = 0; i < shown - taskCount; i++) {
+  const runStart = report.unassigned.roots.length - shownRuns;
+  for (let i = runStart; i < runStart + shownRuns; i++) {
     const root = report.unassigned.roots[i];
+    const start = report.unassigned.roots[i - 1]?.end ?? 0;
     add(report.unassigned.ordered, runName(root.run), root.delivery, root.feedback, root.truncated, start, root.end);
-    start = root.end;
   }
+  if (byHeight) body.push(fit(hiddenRows(byHeight, byLimit), inner, "…"));
   const labelWidth = Math.min(Math.floor(inner * .3), Math.max(0, ...rows.map(row => visibleWidth(row.label))));
   const rolesWidth = Math.min(Math.floor(inner * .35), Math.max(0, ...rows.map(row => visibleWidth(row.roles))));
   const column = (value: string, width: number) => {
@@ -245,7 +256,7 @@ function coordinatedSummary(report: PreparedProgress, width: number, maxTasks: n
   for (const row of rows) body.push(fit(inner >= 40
     ? `${column(row.label, labelWidth)} ${column(row.roles, rolesWidth)} · ${row.summary}`
     : `${row.label} ${row.roles} · ${row.summary}`, inner, "…"));
-  if (shown < total) body.push(fit(hiddenRows(total - shown, shown < allowed), inner, "…"));
+  if (!byHeight && byLimit) body.push(fit(hiddenRows(0, byLimit), inner, "…"));
   const accepted = report.tasks.filter(group => group.task.status === "accepted").length;
   const lower = report.truncated || report.view.incomplete ? "+" : "";
   return summaryBox(body, width, `${prefix(icons.status.accepted, `${accepted}/${report.tasks.length}`)} · ${prefix(icons.agents, `${report.count}${lower}`)}`);
