@@ -16,19 +16,11 @@ const normalize = (value: string): ReportedOutcome | undefined => {
 const outcome = "CHANGES[ _-]+REQUIRED|COMPLETE|PASS(?:ED)?|PARTIAL|BLOCKED|FAIL(?:ED)?";
 const prefix = String.raw`^[ \t]*(?:#{1,6}[ \t]+)?[ \t]*\**[ \t]*`;
 const field = String.raw`(STATUS|VERDICT)[ \t*]*[:=—–-][ \t*_\x60]*`;
-const patterns = (flattened: boolean) => {
-  const nextField = flattened ? String.raw`|(?=[ \t]+(?:#{1,6}[ \t]+|\*\*[A-Z][A-Z ]*:\*\*))` : "";
-  const end = String.raw`[ \t]*[*_\x60]*(?:[ \t]*(?:$|[:;—–])|[ \t]+-[ \t]+${nextField})`;
-  return {
-    explicit: new RegExp(`${prefix}${field}(${outcome}|APPROVED|NEEDS +CHANGES)${end}`, "i"),
-    standalone: new RegExp(`${prefix}(${outcome})${end}`, "i"),
-  };
+const end = String.raw`[ \t]*[*_\x60]*(?:[ \t]*(?:$|[:;—–])|[ \t]+-[ \t]+)`;
+const native = {
+  explicit: new RegExp(`${prefix}${field}(${outcome}|APPROVED|NEEDS +CHANGES)${end}`, "i"),
+  standalone: new RegExp(`${prefix}(${outcome})${end}`, "i"),
 };
-const native = patterns(false);
-const history = patterns(true);
-// History v1 loses line boundaries. Only surviving Markdown markers, including
-// the review agent's **Verdict:** field, can identify fields inside an excerpt.
-const historyField = / (?=#{1,6} +\**(?:STATUS|VERDICT)\b|\*\*VERDICT:\*\*)/gi;
 
 function* nativeLines(summary: string, fenceBoundary = false): Iterable<string> {
   let fence: string | undefined;
@@ -43,43 +35,13 @@ function* nativeLines(summary: string, fenceBoundary = false): Iterable<string> 
   }
 }
 
-function* historySections(summary: string): Iterable<string> {
-  let fence: string | undefined;
-  let start = 0;
-  // A flattened fence no longer has a line ending. Skip ambiguous fenced spans
-  // rather than turning their Markdown examples into results.
-  for (const marker of summary.matchAll(/(?:^| )(`{3,}|~{3,})/g)) {
-    const end = marker.index + marker[0].length;
-    if (!fence) {
-      yield summary.slice(start, marker.index);
-      fence = marker[1];
-    } else if (marker[1].startsWith(fence) && (end === summary.length || summary[end] === " ")) {
-      start = end;
-      fence = undefined;
-    }
-  }
-  if (!fence) yield summary.slice(start);
-}
-
-function* historyLines(summary: string): Iterable<string> {
-  let first = true;
-  for (const section of historySections(summary)) {
-    if (!section.trim()) continue;
-    if (first) {
-      first = false;
-      yield section;
-    }
-    for (const marker of section.matchAll(historyField)) yield section.slice(marker.index);
-  }
-}
-
-export function reportedOutcome(structured: string | undefined, summary: string | undefined, flattened = false): ReportedOutcome | undefined {
+export function reportedOutcome(structured: string | undefined, summary: string | undefined): ReportedOutcome | undefined {
   const authoritative = structured ? normalize(structured) : undefined;
   if (authoritative || !summary) return authoritative;
-  const { explicit, standalone } = flattened ? history : native;
+  const { explicit, standalone } = native;
   let first = true;
   let status: ReportedOutcome | undefined;
-  for (const line of flattened ? historyLines(summary) : nativeLines(summary)) {
+  for (const line of nativeLines(summary)) {
     if (first) {
       first = false;
       const match = standalone.exec(line);

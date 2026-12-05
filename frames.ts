@@ -6,7 +6,6 @@ import { safeTitle, type FrameOptions } from "./config.ts";
 import { frameContentLine, frameWidth } from "./frame-layout.ts";
 
 const reset = "\x1b[0m";
-const upstreamAmber = "\x1b[38;2;214;158;46m";
 export const isImageLine = (line: string) => /\x1b(?:_G|\]1337;File=)/.test(line);
 export const hasContent = (line: string) => isImageLine(line) || stripTerminalSequences(line).trim() !== "";
 const fits = (line: string, width: number) => visibleWidth(line) <= width ? line : truncateToWidth(line, width, "");
@@ -87,56 +86,5 @@ function wrapFrame(child: Component, options: FrameOptions, reserveMargin: boole
       if (x < 0 || x >= width || y < 0 || y >= body.length) return undefined;
       return child.handleMouse?.({ ...event, x, y, width, height: body.length });
     },
-  };
-}
-
-/** Adopt the original pi-herdr-subagents card without copying its report renderer. */
-export function subagentFrame(child: Component, options: FrameOptions, sender: string): Component {
-  const title = options.title.replaceAll("{sender}", () => sender);
-  const fallback = wrapFrame(child, { ...options, title }, false, "");
-  let removed = false;
-  let fallbackUsed = false;
-  let renderedWidth = 0;
-  return {
-    invalidate: () => child.invalidate(),
-    render(width) {
-      removed = false;
-      fallbackUsed = false;
-      width = frameWidth(width);
-      renderedWidth = width;
-      if (width < 1) return [];
-      const lines = child.render(width);
-      const first = lines.findIndex(hasContent);
-      const last = lines.findLastIndex(hasContent);
-      const header = first === -1 ? "" : stripTerminalSequences(lines[first]);
-      const footer = last === -1 ? "" : stripTerminalSequences(lines[last]);
-      const upstreamHeader = header.startsWith("╭") && (header.startsWith("╭─ Message from ") || lines[first]?.startsWith(upstreamAmber));
-      if (width < 3 || !upstreamHeader || !/^╰─*╯$/.test(footer)) {
-        fallbackUsed = true;
-        return fallback.render(width);
-      }
-      if (!options.enabled) {
-        removed = true;
-        return lines.slice(first + 1, last).map((line) => {
-          // Remove only the boundary cells, preserving the native report's colors.
-          return line.replace(/^\x1b\[[\d;]+m│\x1b\[0m/, "").replace(/\x1b\[[\d;]+m│\x1b\[0m$/, "");
-        });
-      }
-      const color = accent(options);
-      const restyled = lines.slice();
-      restyled[first] = top(safeTitle(title), width, color);
-      restyled[last] = bottom(width, color);
-      for (let i = first + 1; i < last; i++) {
-        if (isImageLine(lines[i])) continue;
-        const raw = lines[i].replace(`${upstreamAmber}│${reset}`, "")
-          .replace(/\x1b\[38;2;214;158;46m│\x1b\[0m$/, "");
-        const content = fits(frameContentLine(raw, ""), width - 2);
-        restyled[i] = `${color}│${reset}${content}${reset}${" ".repeat(width - 2 - visibleWidth(content))}${color}│${reset}`;
-      }
-      return restyled;
-    },
-    // The original report currently has no mouse actions when its borders are removed.
-    handleMouse: (event) => event.x >= renderedWidth ? undefined
-      : fallbackUsed ? fallback.handleMouse?.(event) : removed ? undefined : child.handleMouse?.({ ...event, width: renderedWidth }),
   };
 }

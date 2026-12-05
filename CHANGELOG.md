@@ -1,5 +1,20 @@
 # Changelog
 
+## [3.0.0]
+
+### Breaking changes
+
+- Require Pi 1.8.0 instead of 1.6.0 and verify the existing adapters with the updated host's runtime and simulated TUI.
+- Remove the legacy pi-herdr-subagents dashboard reader, plan/runtime/lineage history fallback, flattened v1 excerpt parsing and obsolete `progress.details` configuration allowance. Existing session files are not modified; current pi-subagents activity, bounded history recovery, detailed reports and HTML export remain supported.
+- Stop suppressing the obsolete native plan widget. clear-pi owns only its own activity panel; configure pi-subagents 0.90.0 separately with top-level `asyncWidget: false` and `fleetView: false` to keep one automatic summary while retaining the manual Fleet inspector, tracking, events, notifications and diagnostics.
+- Document that disabling clear-pi with static native panels disabled leaves no automatic panel, without promising automatic upstream restoration.
+
+### Verification and maintenance
+
+- Update Pi and its dependency family to 1.8.0, including cross-spawn 7.1.2 for Windows command/argument-injection fixes; scope a minimatch 11.0.10 override to Pi for glob-matching/cache advisories, including GHSA-3924-r96c-gp9w. This patches the repository dependency tree, not separately installed host libraries or bundled CLIs.
+- Remove the unused herdr frame adapter, legacy reader tests and its benchmark; retain historical transcript cards, shared safe file readers, current outcome semantics, report rendering and lifecycle/watch regression coverage.
+- Cover event-driven updates without a native panel, distinct launches with identical prompts, same-run deduplication across sources, report/export commands and off/restart/branch behavior. Provide an opt-in check against the installed 0.90.0 tracker without launching children.
+
 ## [2.3.1]
 
 - Recover nested subagents beneath revived coordinators when upstream summaries omit children, using run-scoped launch receipts without mixing historical sessions or duplicating RPC entries.

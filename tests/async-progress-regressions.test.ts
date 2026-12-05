@@ -31,7 +31,7 @@ test("unavailable child launch IDs retain separate workflow keys and use known a
   }
 });
 
-test("empty workflow validation results leave the legacy reader available", async () => {
+test("empty workflow validation results do not invent activity", async () => {
   assert.equal(await readAsyncProgress(manager({ mode: "workflow", results: [] }), new Map()), undefined);
 });
 
@@ -241,7 +241,7 @@ test("a status result whose call fell before the 20000-entry window is still cla
 
 const windowPadding = () => Array.from({ length: 19999 }, (_, index) => ({ type: "message", id: `pad-${index}`, message: { role: "user", content: "x" } }));
 
-test("dashboard legacy fallback retains the scan limit when only a status reply remains", async t => {
+test("dashboard retains the scan limit without falling back to a legacy plan", async t => {
   const dir = await mkdtemp(join(tmpdir(), "clear-fallback-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const m = calls(["launch", { agent: "worker", task: "x" }, { mode: "single", runId: "queried" }],
@@ -260,12 +260,11 @@ test("dashboard legacy fallback retains the scan limit when only a status reply 
   } } };
   await dashboard.start(ctx, { ...defaultProgress, enabled: false }, () => {});
   await command.handler("full", ctx);
-  assert.match(report, /Legacy plan/);
-  assert.doesNotMatch(report, /queried/);
-  assert.match(report, /Incomplete evidence; run counts are a lower bound/);
+  assert.doesNotMatch(report, /Legacy plan|queried|Foreign inherited plan/);
+  assert.match(report, /Incomplete evidence; counts are a lower bound/);
   branch[0].data.authority.sessionId = "other";
   await command.handler("full", ctx);
-  assert.match(report, /Foreign inherited plan/);
+  assert.doesNotMatch(report, /Legacy plan|Foreign inherited plan/);
   assert.match(report, /counts are a lower bound/);
 });
 

@@ -25,12 +25,12 @@ const providerImport = registerHooks({
 const { createAssistantMessageEventStream } = await import("@earendil-works/pi-ai");
 providerImport.deregister();
 
-test("installed Pi 1.6.0: transcript, progress and questionnaire in the real TUI", { timeout: 15_000 }, t => exerciseTranscript(t, "stop"));
-test("installed Pi 1.6.0: transcript in the real TUI with an idle wake after output limit", { timeout: 15_000 }, t => exerciseTranscript(t, "length"));
+test("installed Pi 1.8.0: transcript, progress and questionnaire in the real TUI", { timeout: 15_000 }, t => exerciseTranscript(t, "stop"));
+test("installed Pi 1.8.0: transcript in the real TUI with an idle wake after output limit", { timeout: 15_000 }, t => exerciseTranscript(t, "length"));
 
 async function exerciseTranscript(t: TestContext, answerStopReason: "stop" | "length") {
   const piVersion = JSON.parse(readFileSync(new URL("../package.json", piEntry), "utf8")).version;
-  assert.equal(piVersion, "1.6.0");
+  assert.equal(piVersion, "1.8.0");
   const cwd = mkdtempSync(join(tmpdir(), "clear-pi-transcript-"));
   const agentDir = join(cwd, "agent");
   t.after(() => rmSync(cwd, { recursive: true, force: true }));

@@ -5,7 +5,7 @@ import { matchesKey, truncateToWidth, type TuiMouseEvent } from "@earendil-works
 import { createAsyncProgress } from "./async-progress.ts";
 import { activityComponent, activityScrollClick, renderActivity } from "./activity-view.ts";
 import { defaultProgress, defaultProgressIcons, type ProgressIcons, type ProgressOptions } from "./config.ts";
-import { createProgressReader, isProgressEntry, type ProgressChanges, type ProgressSnapshot, type ProgressWatch } from "./progress-data.ts";
+import { isProgressEntry, type ProgressSnapshot, type ProgressWatch } from "./progress-data.ts";
 import { saveProgressExport } from "./progress-export.ts";
 import { prepareProgress, renderProgress, type PreparedProgress, type ProgressView } from "./progress-view.ts";
 
@@ -39,7 +39,7 @@ function extendsWithoutProgress(manager: Manager, from: string | null, leaf: str
 }
 
 interface DashboardDependencies {
-  createReader?: () => (manager: Manager, changes?: ProgressChanges) => Promise<ProgressSnapshot>;
+  createReader?: () => (manager: Manager) => Promise<ProgressSnapshot>;
   watch?: typeof watch;
   render?: typeof renderProgress;
 }
@@ -47,13 +47,8 @@ interface DashboardDependencies {
 /** Presentation only: no transcript writes, tools, model requests, or control bus. */
 export function createProgressDashboard(pi: ExtensionAPI, dependencies: DashboardDependencies = {}) {
   const asyncProgress = dependencies.createReader ? undefined : createAsyncProgress(pi, () => { invalidate(); });
-  const readFactory = dependencies.createReader ?? (() => {
-    const legacy = createProgressReader();
-    return async (manager: Manager, changes?: ProgressChanges): Promise<ProgressSnapshot> => {
-      const native = await asyncProgress!.read(manager);
-      return native?.view.activity ? native : legacy(manager, changes, native?.view.incomplete);
-    };
-  });
+  const readFactory = dependencies.createReader ?? (() => async (manager: Manager): Promise<ProgressSnapshot> =>
+    await asyncProgress!.read(manager) ?? { view: empty, watches: [] });
   const renderReport = dependencies.render ?? renderProgress;
   let context: ExtensionContext | undefined;
   let options = { ...defaultProgress };
@@ -71,8 +66,6 @@ export function createProgressDashboard(pi: ExtensionAPI, dependencies: Dashboar
   let inFlight: { manager: ExtensionContext["sessionManager"]; key: string | undefined; generation: number; done: Promise<void> } | undefined;
   let generation = 0;
   let branch: ReturnType<typeof branchPoint> | undefined;
-  // undefined requests a full reconciliation; a map coalesces trusted exact file events.
-  let dirty: Map<string, ReadonlySet<string>> | undefined;
   let lifecycle = 0;
   let mounted = false;
   let stopped = true;
@@ -111,8 +104,6 @@ export function createProgressDashboard(pi: ExtensionAPI, dependencies: Dashboar
       mounted = false;
       return;
     }
-    // Replace herdr's plan summary, but leave the explicitly opened history tree alone.
-    ctx.ui.setWidget("subagent-plan", undefined);
     if (mounted) return;
     ctx.ui.setWidget(PROGRESS_WIDGET, (tui, theme) => {
       const rows = reportRows("compact");
@@ -134,16 +125,7 @@ export function createProgressDashboard(pi: ExtensionAPI, dependencies: Dashboar
     }, 80);
     pending.unref();
   };
-  const invalidate = (file?: { directory: string; name: string } | "artifact") => {
-    if (!file) dirty = undefined;
-    else if (file !== "artifact" && dirty) {
-      const names = new Set([...(dirty.get(file.directory) ?? []), file.name]);
-      if (names.size > 256) dirty = undefined;
-      else dirty.set(file.directory, names);
-    }
-    generation++;
-    schedule();
-  };
+  const invalidate = () => { generation++; schedule(); };
   const syncBranch = (manager: Manager, force = false) => {
     const next = branchPoint(manager);
     const previous = branch;
@@ -199,11 +181,10 @@ export function createProgressDashboard(pi: ExtensionAPI, dependencies: Dashboar
             invalidate();
             return;
           }
-          for (const { filename: filter, artifact } of entry.targets) {
+          for (const { filename: filter } of entry.targets) {
             const matches = typeof filter === "string" ? matchesName(filter) : filter.test(name);
             if (matches) {
-              // Manifest/profile reads are always fresh; ancestor changes need full discovery.
-              invalidate(typeof filter !== "string" ? { directory, name } : artifact ? "artifact" : undefined);
+              invalidate();
               break;
             }
           }
@@ -224,14 +205,13 @@ export function createProgressDashboard(pi: ExtensionAPI, dependencies: Dashboar
     if (added) invalidate();
     return covered;
   };
-  const refresh = (oneShot = false, forceFull = false) => {
+  const refresh = (oneShot = false) => {
     const reader = read;
     if (stopped || !context || (!options.enabled && !oneShot) || !reader) { paint(); return Promise.resolve(); }
     const manager = context.sessionManager;
     syncBranch(manager);
     clearPending();
     const job = { manager, key: branch!.key, generation, done: Promise.resolve() };
-    const changes = !forceFull && options.enabled && currentProjection()?.covered && dirty ? new Map(dirty) : undefined;
     inFlight = job;
     const current = () => {
       if (inFlight !== job || context?.sessionManager !== manager) return false;
@@ -240,14 +220,12 @@ export function createProgressDashboard(pi: ExtensionAPI, dependencies: Dashboar
     };
     job.done = (async () => {
       try {
-        const next = await reader(manager, changes);
+        const next = await reader(manager);
         if (!current()) return;
         const covered = options.enabled && observe(next.watches);
         projection = { key: job.key, view: next.view, exportable: !!manager.getSessionFile() && !!manager.getHeader()?.id, generation: job.generation, covered };
-        if (generation === job.generation) dirty = covered ? new Map() : undefined;
       } catch {
         if (!current()) return;
-        dirty = undefined;
         projection = { key: job.key, view: { ...empty, notice: "Progress data unavailable; no completion inferred.", incomplete: true },
           exportable: false, generation: job.generation, covered: false };
         clearWatchers();
@@ -276,10 +254,9 @@ export function createProgressDashboard(pi: ExtensionAPI, dependencies: Dashboar
     read = undefined;
     projection = undefined;
     branch = undefined;
-    dirty = undefined;
   };
   const command: Parameters<ExtensionAPI["registerCommand"]>[1] = {
-    description: `Show/export plan and agent progress without model calls: ${actionList}`,
+    description: `Show/export subagent activity without model calls: ${actionList}`,
     getArgumentCompletions: prefix => ACTIONS
       .filter(value => value.startsWith(prefix)).map(value => ({ value, label: value })),
     handler: async (args, ctx) => {
@@ -319,7 +296,6 @@ export function createProgressDashboard(pi: ExtensionAPI, dependencies: Dashboar
         inFlight = undefined;
         clearWatchers();
         asyncProgress?.stop();
-        dirty = undefined;
         if (projection) projection.covered = false;
         paint();
         requestRender?.();
@@ -330,7 +306,7 @@ export function createProgressDashboard(pi: ExtensionAPI, dependencies: Dashboar
         options.enabled = true;
         asyncProgress?.invalidate();
         read ??= readFactory();
-        await refresh(false, true);
+        await refresh();
         return;
       }
       if (typeof ctx.ui.custom === "function") {

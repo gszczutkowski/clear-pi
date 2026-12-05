@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { readAsyncProgress, createAsyncProgress } from "../async-progress.ts";
 import { activityRows } from "../activity-view.ts";
+import { renderProgress } from "../progress-view.ts";
+import { renderProgressHtml } from "../progress-export.ts";
 
 function manager(details: any = {}, call = "launch") {
   const branch: any[] = [
@@ -15,6 +17,21 @@ function manager(details: any = {}, call = "launch") {
   return { getBranch: () => branch, getSessionFile: () => "/session.jsonl", getHeader: () => ({ id: "session" }) } as any;
 }
 const source = { agent: "worker", model: "provider/model", thinking: "high", turnCount: 2, tokens: { total: 5900 }, durationMs: 60165, status: "complete" };
+
+test("current metadata and reports discard OSC 8 destinations without losing visible text", async () => {
+  for (const end of ["\x07", "\x1b\\"]) {
+    const link = `\x1b]8;;https://private.invalid/secret${end}Visible label\x1b]8;;${end}`;
+    const snapshot = await readAsyncProgress(manager({ mode: "single", runId: "safe", results: [{
+      agent: "worker", task: link, finalOutput: `VERDICT: PASS — ${link}`, exitCode: 0,
+    }] }), new Map());
+    const view = snapshot!.view;
+    assert.equal(view.unassigned[0].task, "Visible label");
+    for (const output of [activityRows(view).rows.join("\n"), renderProgress(view, 140, { details: true }).join("\n"), renderProgressHtml(view)]) {
+      assert.match(output, /Visible label/);
+      assert.doesNotMatch(output, /private\.invalid|secret/);
+    }
+  }
+});
 
 test("foreground native results rebuild flat rows and retain real acceptance independent of exit0", async () => {
   const m = manager({ mode: "single", runId: "one", results: [{ ...source, index: 0, exitCode: 0, acceptance: { status: "rejected" }, finalOutput: "Report" }] });

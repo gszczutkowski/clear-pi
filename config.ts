@@ -199,7 +199,7 @@ function unknownSettings(input: Record<string, unknown>): string | undefined {
   check(footer, Object.keys(defaultFooter), "footer.");
   for (const key of Object.keys(defaultFooter)) check(footer[key], ["enabled", "icon"], `footer.${key}.`);
   const progress = record(input.progress);
-  check(progress, [...Object.keys(defaultProgress), "icons", "details"], "progress."); // Legacy details is intentionally ignored.
+  check(progress, [...Object.keys(defaultProgress), "icons"], "progress.");
   const icons = record(progress.icons);
   check(icons, Object.keys(defaultProgressIcons).filter(key => key !== "model" && key !== "thinking"), "progress.icons.");
   check(icons.status, Object.keys(defaultStatusIcons), "progress.icons.status.");

@@ -127,8 +127,8 @@ test("unknown configuration keys warn without discarding valid fields or flags",
     }));
     const { settings, warning } = loadSettings(pathToFileURL(file));
     assert.match(warning ?? "", /unknown config keys ignored/);
-    for (const key of ["typo", "footer.cwd.enable", "transcriptNotices.skill.colour"]) assert.ok(warning?.includes(key));
-    assert.doesNotMatch(warning ?? "", /release captain|progress\.details|codexQuota/);
+    for (const key of ["typo", "footer.cwd.enable", "transcriptNotices.skill.colour", "progress.details"]) assert.ok(warning?.includes(key));
+    assert.doesNotMatch(warning ?? "", /release captain|codexQuota/);
     assert.equal(settings.footer.codexQuota.enabled, false);
     assert.equal(settings.footer.cwd.enabled, true);
     assert.deepEqual(settings.transcriptNotices.skill, { enabled: false, title: "Skill", color: "#FF9F43" });

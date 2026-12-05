@@ -7,14 +7,13 @@ import { join } from "node:path";
 import { createProgressDashboard, PROGRESS_WIDGET } from "../progress.ts";
 import { defaultProgress, parseSettings } from "../config.ts";
 import { renderProgress, type ProgressView } from "../progress-view.ts";
-import type { ProgressChanges, ProgressWatch } from "../progress-data.ts";
+import type { ProgressWatch } from "../progress-data.ts";
 
 function harness() {
   const commands = new Map<string, any>();
   let reads = 0, paints = 0, renders = 0, reports = 0;
   let leaf: string | null = "branch-a";
   const entries = new Map<string, Record<string, unknown>>();
-  const requests: (ProgressChanges | undefined)[] = [];
   let blocker: Promise<void> | undefined;
   let widget: any;
   let mode = "tui";
@@ -23,27 +22,20 @@ function harness() {
   let view: ProgressView = { title: "Demo", tasks: [{ id: "T1", title: "Feature", status: "pending", runs: [] }], unassigned: [] };
   let broken = false;
   let unavailableDirectory: string | undefined;
-  const hiddenWidgets: string[] = [];
   const watches: { path: string; callback: Function; closed: boolean; emitter: EventEmitter }[] = [];
   const ctx: any = { get mode() { return mode; }, hasUI: true, sessionManager: {
     getSessionDir: () => "/scope", getSessionFile: () => "/scope/session-test.jsonl",
     getHeader: () => ({ id: "session-test" }), getLeafId: () => leaf, getEntry: (id: string) => entries.get(id),
   }, ui: {
     setWidget(key: string, factory: any) {
-      if (key !== PROGRESS_WIDGET) {
-        assert.equal(key, "subagent-plan", "leave the native /subagents-tree widget untouched");
-        assert.equal(factory, undefined);
-        hiddenWidgets.push(key);
-        return;
-      }
+      assert.equal(key, PROGRESS_WIDGET, "never change another extension's widgets");
       paints++;
       widget = factory?.({}, { fg: (_: string, line: string) => line });
     },
     notify() {},
   } };
   const dashboard = createProgressDashboard({ registerCommand: (key: string, command: any) => commands.set(key, command) } as any, {
-    createReader: () => async (_manager, changes) => {
-      requests.push(changes);
+    createReader: () => async () => {
       reads++;
       const snapshot = { view, watches: [...directories.map(directory => ({ directory, filename: /^[a-f0-9]{64}\.json$/ })), ...extraTargets] };
       const waiting = blocker;
@@ -61,12 +53,12 @@ function harness() {
       return Object.assign(emitter, { close: () => { item.closed = true; } });
     }) as any,
   });
-  return { dashboard, ctx, watches, hiddenWidgets, commands, command: (args: string) => commands.get("clear-progress").handler(args, ctx),
+  return { dashboard, ctx, watches, commands, command: (args: string) => commands.get("clear-progress").handler(args, ctx),
     start: () => dashboard.start(ctx, { ...defaultProgress }, () => renders++),
     rendered: () => widget?.render(100).join("\n"), reads: () => reads, paints: () => paints, renders: () => renders,
     setView: (next: ProgressView) => { view = next; }, setDirectories: (next: string[]) => { directories = next; },
     setMode: (next: string) => { mode = next; }, fail: () => { broken = true; }, setLeaf: (next: string) => { leaf = next; },
-    requests, append: (id: string, entry: Record<string, unknown>) => { entries.set(id, { id, parentId: leaf, ...entry }); leaf = id; },
+    append: (id: string, entry: Record<string, unknown>) => { entries.set(id, { id, parentId: leaf, ...entry }); leaf = id; },
     setExtraTargets: (targets: ProgressWatch[]) => { extraTargets = targets; },
     reports: () => reports, delayNextRead: () => { const deferred = Promise.withResolvers<void>(); blocker = deferred.promise; return deferred.resolve; },
     loseWatch: (index: number) => {
@@ -158,7 +150,6 @@ test("controller has no startup side effects and uses display-only commands", as
   h.setView({ title: "Updated", tasks: [{ id: "T1", title: "Feature", status: "accepted", runs: [] }], unassigned: [] });
   await h.command("compact");
   assert.equal(h.rendered(), undefined);
-  assert.deepEqual(h.hiddenWidgets, []);
   assert.deepEqual([...h.commands.keys()], ["clear-progress"]);
   assert.equal(h.paints(), initialPaints); // No component churn on refresh.
   assert.ok(h.renders() >= 2);
@@ -203,7 +194,6 @@ test("Solo stays unmounted until observed runs arrive, and removes the panel whe
     await h.start();
     await h.command("expand");
     assert.equal(h.rendered(), undefined);
-    assert.deepEqual(h.hiddenWidgets, []);
     assert.ok(h.watches.some(watch => !watch.closed));
     h.setView({ title: "Delegated", tasks: [], unassigned: [{ id: "run", name: "Implement", role: "worker",
       task: "Saved task", status: "SAVED", children: [] }] });
@@ -215,9 +205,8 @@ test("Solo stays unmounted until observed runs arrive, and removes the panel whe
     h.setView({ title: "Solo again", tasks: [], unassigned: [] });
     await h.command("refresh");
     assert.equal(h.rendered(), undefined);
-    const suppressions = h.hiddenWidgets.length;
     await h.command("expand");
-    assert.equal(h.hiddenWidgets.length, suppressions);
+    assert.equal(h.rendered(), undefined);
   } finally { h.dashboard.stop(); }
 });
 
@@ -378,21 +367,19 @@ test("ordinary branch appends preserve the dashboard without disk reads; evidenc
     await new Promise(resolve => setTimeout(resolve, 120));
     assert.equal(h.rendered(), original);
     assert.equal(h.reads(), before);
-    h.setView(savedRun("Updated plan evidence"));
-    h.append("plan", { type: "custom", customType: "pi-subagents-plan/v1" });
+    h.setView(savedRun("Updated subagent evidence"));
+    h.append("subagent", { type: "message", message: { role: "toolResult", toolName: "subagent" } });
     h.append("assistant", { type: "message", message: { role: "assistant" } });
     h.dashboard.update(h.ctx);
     await new Promise(resolve => setTimeout(resolve, 120));
-    assert.match(h.rendered(), /Updated plan evidence/);
+    assert.match(h.rendered(), /Updated subagent evidence/);
     assert.equal(h.reads(), before + 1);
-    assert.equal(h.requests.at(-1), undefined);
     h.setLeaf("user");
     h.setView(savedRun("Branch evidence"));
     h.dashboard.update(h.ctx);
     await new Promise(resolve => setTimeout(resolve, 120));
     assert.match(h.rendered(), /Branch evidence/);
     assert.equal(h.reads(), before + 2);
-    assert.equal(h.requests.at(-1), undefined);
   } finally { h.dashboard.stop(); }
 });
 
@@ -407,7 +394,6 @@ test("harmless appends during a file refresh do not discard the new snapshot", a
     h.watches[0].callback("rename", eventFilename);
     await new Promise(resolve => setTimeout(resolve, 120));
     assert.equal(h.reads(), before + 1);
-    assert.deepEqual(h.requests.at(-1), new Map([["/scope/history", new Set([eventFilename])]]));
     h.append("assistant", { type: "message", message: { role: "assistant" } });
     h.dashboard.update(h.ctx);
     release();
@@ -592,14 +578,13 @@ test("watch events are filtered by exact filenames, with a fallback for missing 
     callback("change", null);
     await new Promise(resolve => setTimeout(resolve, 120));
     assert.equal(h.reads(), count + 1);
-    assert.equal(h.requests.at(-1), undefined); // The unnamed event supersedes the exact filename.
     callback("rename", null);
     await new Promise(resolve => setTimeout(resolve, 120));
     assert.equal(h.reads(), count + 2);
   } finally { h.dashboard.stop(); }
 });
 
-test("known artifacts can refresh alongside batched history paths, but ancestor changes reconcile", async () => {
+test("known artifacts and history paths coalesce, and ancestor changes refresh", async () => {
   const h = harness();
   h.setExtraTargets([{ directory: "/scope/runtime", filename: "manifest.json", artifact: true },
     { directory: "/scope", filename: "new-history" }]);
@@ -613,11 +598,9 @@ test("known artifacts can refresh alongside batched history paths, but ancestor 
     h.watches[0].callback("rename", other);
     await new Promise(resolve => setTimeout(resolve, 120));
     assert.equal(h.reads(), before + 1);
-    assert.deepEqual(h.requests.at(-1), new Map([["/scope/history", new Set([eventFilename, other])]]));
     h.watches[2].callback("rename", "new-history");
     await new Promise(resolve => setTimeout(resolve, 120));
     assert.equal(h.reads(), before + 2);
-    assert.equal(h.requests.at(-1), undefined);
   } finally { h.dashboard.stop(); }
 });
 

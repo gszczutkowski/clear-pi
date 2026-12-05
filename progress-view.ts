@@ -8,7 +8,7 @@ export interface ProgressView { title: string | null; tasks: ProgressTask[]; una
 export interface ProgressTask { id: string; title: string; status: string; runs: ProgressRun[] }
 export interface ProgressRun {
   id: string; name: string; role: string; task: string; status: string;
-  model?: string; thinking?: string; summary?: string; result?: string; historyExcerpt?: boolean;
+  model?: string; thinking?: string; summary?: string; result?: string;
   resultStatus?: string; children: ProgressRun[]; notice?: string;
   kind?: "workflow"; taskId?: string; turns?: number; tokens?: number; durationMs?: number;
   requestedModel?: string; acceptance?: string; workOutcome?: WorkOutcome;
@@ -140,7 +140,7 @@ function runtimeFields(run: ProgressRun, icons: ProgressIcons, portable: boolean
 }
 const outcomeOf = (run: ProgressRun) => {
   const result = run.result ?? run.summary;
-  return reportedOutcome(run.resultStatus, result && stripTerminalSequences(result), run.historyExcerpt);
+  return reportedOutcome(run.resultStatus, result && stripTerminalSequences(result));
 };
 function roleMark(node: Node, icons: ProgressIcons, problem: boolean): string {
   return roleIcon(icons.roles, node.role, problem);
@@ -284,7 +284,7 @@ function fullRun(node: Node, width: number, icons: ProgressIcons, portable: bool
   content.push(...fullField("Task", clean(run.task) ? run.task : "—", available));
   if (parent) content.push(...fullField("Parent", parent, available));
   const result = run.result ?? run.summary;
-  if (result) content.push(...fullField(run.historyExcerpt ? "Excerpt" : "Result", result, available));
+  if (result) content.push(...fullField("Result", result, available));
   if (run.acceptance) content.push(...fullField("Acceptance", run.acceptance, available));
   if (run.notice) content.push(...fullField("Notice", run.notice, available));
   if (outcome || node.delivery === "completed") {

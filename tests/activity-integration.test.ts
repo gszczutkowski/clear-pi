@@ -9,7 +9,7 @@ import { createProgressDashboard } from "../progress.ts";
 import { defaultProgress } from "../config.ts";
 import type { ProgressView } from "../progress-view.ts";
 
-test("Pi 1.6 fullscreen dispatches actual widget header clicks; overlay owns arrows, editor does not", { timeout: 15000 }, async t => {
+test("Pi 1.8 fullscreen dispatches actual widget header clicks; overlay owns arrows, editor does not", { timeout: 15000 }, async t => {
   const cwd = mkdtempSync(join(tmpdir(), "clear-activity-tui-")), agentDir = join(cwd, "agent");
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   t.mock.method(globalThis, "fetch", () => { throw new Error("No network in TUI test"); });
