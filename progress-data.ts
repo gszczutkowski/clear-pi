@@ -38,7 +38,8 @@ export function isProgressEntry(entry: SessionEntry): boolean {
     entry.customType.startsWith("pi-subagents-plan/") ||
     ["subagent-custody", "subagent-assignment", "subagent-lineage-assignment/v1"].includes(entry.customType));
   const message = entry.type === "custom_message" ? entry : entry.type === "message" ? entry.message : undefined;
-  return !!message && "customType" in message && (message.customType === "subagent_result" || message.customType === "subagent_ping");
+  return !!message && (("customType" in message && ["subagent_result", "subagent_ping", "subagent-notify", "subagent-incremental-child-notify"].includes(message.customType))
+    || ("role" in message && message.role === "toolResult" && message.toolName === "subagent"));
 }
 
 function sameFile(a: BigIntStats, b: BigIntStats): boolean {
@@ -46,7 +47,7 @@ function sameFile(a: BigIntStats, b: BigIntStats): boolean {
 }
 
 // Bound both the read size and concurrent file handles. Reject files that changed mid-read.
-async function json(path: string, max: number, observed?: BigIntStats): Promise<unknown> {
+export async function readProgressArtifact(path: string, max: number, observed?: BigIntStats): Promise<unknown> {
   observed ??= await lstat(path, { bigint: true });
   if (!observed.isFile() || observed.size > max) throw new Error("Invalid artifact");
   const file = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
@@ -69,15 +70,15 @@ type CachedEvent = { info: BigIntStats; event: RecordData; time: number };
 type Catalog = { info: BigIntStats; files: Map<string, CachedEvent> };
 
 /** Recheck paths and branch authority, even when reusing an observed file catalog. */
-export function createProgressReader(load = json) {
+export function createProgressReader(load = readProgressArtifact) {
   let events = new Map<string, CachedEvent>();
   let catalogs = new Map<string, Catalog>();
   let generation = 0;
-  return async (manager: Manager, changes?: ProgressChanges): Promise<ProgressSnapshot> => {
+  return async (manager: Manager, changes?: ProgressChanges, nativeScanIncomplete = false): Promise<ProgressSnapshot> => {
     const revision = ++generation;
     const next = new Map<string, CachedEvent>();
     const nextCatalogs = new Map<string, Catalog>();
-    const snapshot = await project(manager, events, next, catalogs, nextCatalogs, load, changes);
+    const snapshot = await project(manager, events, next, catalogs, nextCatalogs, load, changes, nativeScanIncomplete);
     if (revision === generation) { events = next; catalogs = nextCatalogs; }
     return snapshot;
   };
@@ -110,7 +111,7 @@ function excerpt(value: string | undefined, max: number): string | undefined {
 
 /** Read-only, same-user snapshot adapter. Saved evidence never establishes liveness or acceptance. */
 async function project(manager: Manager, previous: Map<string, CachedEvent>, next: Map<string, CachedEvent>,
-  catalogs: Map<string, Catalog>, nextCatalogs: Map<string, Catalog>, load: typeof json, changes?: ProgressChanges): Promise<ProgressSnapshot> {
+  catalogs: Map<string, Catalog>, nextCatalogs: Map<string, Catalog>, load: typeof readProgressArtifact, changes: ProgressChanges | undefined, nativeScanIncomplete: boolean): Promise<ProgressSnapshot> {
   const notices = new Set<string>();
   const targets = new Map<string, ProgressWatch>();
   // Canonical paths may change (including symlink replacements); never keep these across snapshots.
@@ -147,6 +148,7 @@ async function project(manager: Manager, previous: Map<string, CachedEvent>, nex
     view.incomplete = true;
     notices.add("Incomplete evidence; run counts are a lower bound");
   };
+  if (nativeScanIncomplete) incomplete();
   const ancestors = new Map<string, Promise<string>>();
   function existingDirectory(path: string): Promise<string> {
     if (!ancestors.has(path)) ancestors.set(path, stat(path).then(info => {

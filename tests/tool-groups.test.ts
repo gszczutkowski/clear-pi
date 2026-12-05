@@ -17,7 +17,8 @@ function setup(arrowTheme = theme) {
   ui.addChild(document);
   const tui = ui as unknown as TUI;
   let globalExpanded = false;
-  const mount = (frames?: Settings["frames"], icons?: TranscriptIcons) => mountToolGroups(tui, arrowTheme, () => globalExpanded, frames, icons);
+  const mount = (frames?: Settings["frames"], icons?: TranscriptIcons, roles?: Settings["progressIcons"]["roles"]) =>
+    mountToolGroups(tui, arrowTheme, () => globalExpanded, frames, icons, undefined, undefined, undefined, undefined, roles);
   const setGlobal = (expanded: boolean) => {
     globalExpanded = expanded;
     for (const row of chat.children) if (row instanceof ToolExecutionComponent || row instanceof SkillInvocationMessageComponent
@@ -82,6 +83,64 @@ test("copy icons change independently and survive cached fragments and resizing"
   assert.ok(copied[0].includes("First prompt"));
   assert.ok(copied[1].includes("First answer"));
   cleanup();
+});
+
+test("a late failure notice follows the copyable answer and stays expandable in cached history", async (t) => {
+  const { chat, tui, assistant, tool, render, mouse } = setup();
+  const copied: string[] = [];
+  let expanded = false;
+  t.after(mountToolGroups(tui, theme, () => expanded, parseSettings(undefined).frames,
+    undefined, undefined, undefined, async text => { copied.push(text); }));
+  chat.addChild(new UserMessageComponent("Check the fixture"));
+  assistant("Running checks");
+  chat.addChild(new CustomMessageComponent({ role: "custom", customType: "subagent_result", display: true,
+    timestamp: 0, content: "Mid-turn report", details: { name: "Scout" } }));
+  assistant("Verifying the report");
+  tool("read", { path: "fixture.txt" });
+  const answerRenders = trackRenders(assistant("The check is complete."));
+  const text = () => render().join("\n");
+  assert.match(text(), /Agent answer \u{f018f}[\s\S]*The check is complete\./u);
+
+  chat.addChild(new CustomMessageComponent({ role: "custom", customType: "subagent-notify", display: true, timestamp: 0,
+    content: "Late failure details", details: { runs: [{ agent: "worker", status: "failed" }] } }));
+  const withNotice = text();
+  assert.deepEqual(render().flatMap(line => /^╭─ (.*?) ─/.exec(line)?.[1] ?? []),
+    ["User prompt \u{f018f}", "Agent activity", "Agent answer \u{f018f}", "󰢻 worker"]);
+  assert.match(withNotice, /Agent activity[\s\S]*Running checks[\s\S]*│ │ ▸ .*Mid-turn report[\s\S]*Verifying the report[\s\S]*Agent answer[\s\S]*The check is complete\.[\s\S]*│ ▸ worker failed/);
+  assert.doesNotMatch(withNotice, /Late failure details/);
+
+  chat.addChild(new UserMessageComponent("Next prompt"));
+  const sealed = text();
+  const cached = answerRenders();
+  assert.equal(text(), sealed);
+  assert.equal(answerRenders(), cached);
+  const click = (label: string, x: number) => mouse(render().findIndex(line => line.includes(label)), { x });
+  assert.equal(click("Agent answer", visibleWidth("╭─ Agent answer "))?.handled, true);
+  await Promise.resolve();
+  assert.deepEqual(copied, ["The check is complete."]);
+  assert.match(text(), /Agent answer \uf42e/);
+  assert.equal(click("▸ worker failed", 2)?.handled, true);
+  assert.match(text(), /▾ worker failed[\s\S]*Late failure details/);
+  assert.match(text(), /▸ .*Mid-turn report/);
+  expanded = true;
+  assert.match(text(), /▾ .*Mid-turn report[\s\S]*Late failure details/);
+  expanded = false;
+  assert.equal(text(), sealed.replace("Agent answer \u{f018f}", "Agent answer \uf42e"));
+});
+
+test("replayed notices without a recorded wake do not split activity on a plain stop", (t) => {
+  const { chat, assistant, mount, render } = setup();
+  chat.addChild(new UserMessageComponent("Original prompt"));
+  assistant("Work before notice");
+  chat.addChild(new CustomMessageComponent({ role: "custom", customType: "subagent-notify", display: true, timestamp: 0,
+    content: "Completion details", details: { runs: [{ agent: "worker", status: "failed" }] } }));
+  assistant("Work after notice");
+  assistant("Only final answer");
+  t.after(mount(parseSettings(undefined).frames));
+  const lines = render();
+  assert.deepEqual(lines.flatMap(line => /^╭─ (.*?) ─/.exec(line)?.[1] ?? []),
+    ["User prompt \u{f018f}", "Agent activity", "Agent answer \u{f018f}"]);
+  assert.match(lines.join("\n"), /Agent activity[\s\S]*Work before notice[\s\S]*│ │ ▸ worker failed[\s\S]*Work after notice[\s\S]*Agent answer[^\n]*\n[^\n]*Only final answer/);
 });
 
 test("copy preserves code indentation with or without Pi output padding", async () => {
@@ -174,9 +233,11 @@ test("messages share activity in order and expand independently from ordinary to
   const cleanup = mount(parseSettings(undefined).frames);
   let text = render().join("\n");
   assert.equal(render().filter(line => line.startsWith("╭")).length, 1);
+  assert.deepEqual(render().flatMap(line => /^│ ╭─ ([^─]+) ─/.exec(line)?.[1] ?? []),
+    ["󰢻 Worker", "󰆌 Scout", "󰛐 Reviewer", "󱙺 Parent"]);
   assert.match(text, /Before communication[\s\S]*sent the message to Worker: Initial assignment[\s\S]*received message from Scout: Incoming report[\s\S]*sent the message to Reviewer: Follow-up[\s\S]*sent the message to Parent: Need decision/);
   assert.doesNotMatch(text, /Hidden|echo ordinary/);
-  const click = (name: string) => mouse(render().findIndex(line => line.includes(name)), { x: 3 });
+  const click = (name: string) => mouse(render().findIndex(line => line.includes(name)), { x: 4 });
   assert.equal(click("received message from Scout")?.handled, true);
   text = render().join("\n");
   assert.match(text, /Hidden report detail/);
@@ -202,8 +263,9 @@ test("communication failures remain visible and expandable, and peer identities 
   assert.match(render().join("\n"), /failed to send the message to Alpha: Launch task \[failed\]/);
   assert.match(render().join("\n"), /failed to send the message to Subagent: Continue task \[failed\]/);
   assert.match(render().join("\n"), /received message from Alpha \(worker\)[\s\S]*received message from Beta \(worker\)/);
+  assert.match(render().join("\n"), /╭─ 󰢻 Alpha [─]+╮[\s\S]*╭─ 󰢻 Beta [─]+╮/);
   assert.doesNotMatch(render().join("\n"), /private\/session|Launch denied|Session unavailable/);
-  mouse(render().findIndex(line => line.includes("failed to send the message to Alpha")), { x: 3 });
+  mouse(render().findIndex(line => line.includes("failed to send the message to Alpha")), { x: 4 });
   assert.match(render().join("\n"), /Launch denied/);
   setGlobal(true);
   assert.match(render().join("\n"), /Session unavailable/);
@@ -514,7 +576,7 @@ test("the prompt uses terminal defaults and the activity body uses one gray, wit
   }
 });
 
-test("adopts the upstream subagent frame without replacing its native content", () => {
+test("recognized legacy reports use configured inner styles, with optional inner borders", () => {
   const { chat, mount, render, ui } = setup();
   const sunset = "\x1b[38;2;214;158;46m";
   const reset = "\x1b[0m";
@@ -528,10 +590,13 @@ test("adopts the upstream subagent frame without replacing its native content", 
   const card = new CustomMessageComponent({ role: "custom", customType: "subagent_result", content: "Report", display: true,
     details: { name: "Resume", agent: "worker" }, timestamp: 0 }, old);
   chat.addChild(card);
-  const frames = parseSettings({ frames: { subagentMessage: { title: "Agent: {sender}", color: "#E00078" } } }).frames;
-  let cleanup = mount(frames);
+  const { frames, progressIcons } = parseSettings({ frames: { subagentMessage: { title: "Agent: {sender}", color: "#E00078" } },
+    progress: { icons: { roles: { worker: { normal: "W" } } } } });
+  let cleanup = mount(frames, undefined, progressIcons.roles);
   assert.equal(render().filter((line) => line.startsWith("╭")).length, 1);
-  assert.match(render().join("\n"), /Agent activity[\s\S]*I have received message from Resume \(worker\): Report/);
+  assert.match(render().join("\n"), /Agent activity[\s\S]*│ ╭─ Agent: W Resume ─+[\s\S]*I have received message from Resume \(worker\): Report/);
+  const color = foregroundAnsi(parseColor("#E00078"), getTerminalColorMode());
+  assert.ok(ui.render(width).some(line => line.includes(`${color}╭─ Agent: W Resume`)));
   assert.ok(!ui.render(width).join("\n").includes(sunset));
   card.setExpanded(true);
   assert.match(render().join("\n"), /Report/);
@@ -539,7 +604,117 @@ test("adopts the upstream subagent frame without replacing its native content", 
   assert.match(render().join("\n"), /Message from Resume/);
   cleanup = mount({ ...frames, subagentMessage: { ...frames.subagentMessage, enabled: false } });
   assert.match(render().join("\n"), /Agent activity[\s\S]*Report/);
+  assert.doesNotMatch(render().join("\n"), /╭─ Agent:|Message from Resume/);
   cleanup();
+});
+
+test("journaled replies and single completion notices wrap at the inner width; unknown schemas stay native", async (t) => {
+  const { CustomEntryComponent } = await import(new URL("./modes/interactive/components/custom-entry.js", import.meta.resolve("@earendil-works/pi-coding-agent")).href);
+  const { chat, mount, assistant, ui, render, mouse, setGlobal } = setup();
+  const { frames, progressIcons } = parseSettings({ progress: { icons: { roles: { coordinator: { normal: "C" }, "feature-coordinator": { normal: "F" } } } } });
+  const row = { type: "custom", customType: "subagent_supervisor_reply", data: {
+    agent: "feature-coordinator", requestId: "request", runId: "run", childIndex: 0, createdAt: 123,
+    message: "First sentence with many words.\n\nSecond sentence has no missing tail.\n\nUnsafe controls: \x1b[2J and \u202e.",
+  } };
+  const native = () => new Text("Unrecognized reply is native", 0, 0);
+  const reply = new CustomEntryComponent(row, native);
+  const nativeRenders = trackRenders(reply);
+  const completion = new CustomMessageComponent({ role: "custom", customType: "subagent-notify", display: true, timestamp: 0,
+    content: "Full completion details", details: { runs: [{ agent: "worker", status: "failed" }] } });
+  chat.addChild(new UserMessageComponent("Question"));
+  const activityRenders = trackRenders(assistant("Work before reply"));
+  chat.addChild(reply);
+  chat.addChild(completion);
+  assistant("Work after reply");
+  chat.addChild(new CustomEntryComponent({ ...row, data: { ...row.data, childIndex: "invalid" } }, native));
+  chat.addChild(new UserMessageComponent("Next question"));
+  t.after(mount(frames, undefined, progressIcons.roles));
+  const collapsed = render().join("\n");
+  assert.match(collapsed, /Work before reply[\s\S]*╭─ F feature-coordinator[\s\S]*▸ reply sent to feature-coordinator[\s\S]*╭─ 󰢻 worker[\s\S]*▸ worker failed[\s\S]*Work after reply[\s\S]*Unrecognized reply is native/);
+  assert.doesNotMatch(collapsed, /First sentence|Full completion details/);
+  assert.equal(nativeRenders(), 0);
+  const renders = activityRenders();
+  assert.equal(render().join("\n"), collapsed);
+  assert.equal(activityRenders(), renders);
+  const y = render().findIndex(line => line.includes("▸ reply sent"));
+  for (const x of [0, 2, width - 3]) assert.equal(mouse(y, { x })?.handled, undefined);
+  assert.equal(mouse(y, { x: 4 })?.handled, true);
+  assert.match(render().join("\n"), /Child index: 0[\s\S]*First sentence[\s\S]*Second sentence[\s\S]*\[U\+001B\]\[2J and \[U\+202E\]/);
+  assert.doesNotMatch(render().join("\n"), /Child target:|Full completion details/);
+  assert.doesNotMatch(ui.render(width).join("\n"), /\x1b\[2J|\u202e/);
+  const narrowWidth = 24;
+  const lines = render(narrowWidth);
+  const body = lines.map(line => line.replaceAll("│", " ").trim()).join(" ").replace(/\s+/g, " ");
+  assert.match(body, /First sentence with many words\.[\s\S]*Second sentence has no missing tail\./);
+  for (let columns = 1; columns <= width; columns++) {
+    assert.ok(ui.render(columns).every(line => visibleWidth(line) <= columns), `overflow at ${columns}`);
+  }
+  setGlobal(true);
+  assert.match(render().join("\n"), /▾ worker failed[\s\S]*Full completion details/);
+  setGlobal(false);
+  assert.equal(render().join("\n"), collapsed);
+});
+
+test("control notices use nested role cards in collapsed and expanded activity", (t) => {
+  const { chat, mount, assistant, render, setGlobal, ui } = setup();
+  const settings = parseSettings({ progress: { icons: { roles: { coordinator: { normal: "C" } } } } });
+  chat.addChild(new UserMessageComponent("Question"));
+  assistant("Work before notices");
+  for (const type of ["needs_attention", "active_long_running"]) {
+    chat.addChild(new CustomMessageComponent({ role: "custom", customType: "subagent_control_notice",
+      display: true, timestamp: 0, content: `Full ${type} details\nRun: fixture-run\nKeep this final sentence.`,
+      details: { source: "async", event: { agent: "coordinator", type, runId: "fixture-run" } } },
+    () => new Text("Native control notice fallback", 0, 0)));
+  }
+  assistant("Work after notices");
+  chat.addChild(new UserMessageComponent("Next question"));
+  t.after(mount(settings.frames, undefined, settings.progressIcons.roles));
+  const collapsed = render().join("\n");
+  assert.equal((collapsed.match(/╭─ Agent activity/g) ?? []).length, 1);
+  assert.equal((collapsed.match(/╭─ C coordinator/g) ?? []).length, 2);
+  assert.match(collapsed, /Work before notices[\s\S]*▸ coordinator needs attention[\s\S]*▸ coordinator active long running[\s\S]*Work after notices/);
+  assert.doesNotMatch(collapsed, /Full needs_attention|fixture-run|Native control notice/);
+  setGlobal(true);
+  const expanded = render().join("\n");
+  assert.match(expanded, /▾ coordinator needs attention[\s\S]*Full needs_attention details[\s\S]*Run: fixture-run[\s\S]*Keep this final sentence/);
+  assert.match(expanded, /▾ coordinator active long running[\s\S]*Full active_long_running details[\s\S]*Keep this final sentence/);
+  for (const columns of [1, 12, 24, width]) assert.ok(ui.render(columns).every(line => visibleWidth(line) <= columns));
+  setGlobal(false);
+  assert.equal(render().join("\n"), collapsed);
+});
+
+test("unknown or malformed control notices remain native", (t) => {
+  const { chat, mount, render } = setup();
+  t.after(mount(parseSettings(undefined).frames));
+  for (const event of [undefined, null, [], "invalid", {}, { agent: "coordinator", type: "unknown" },
+    { agent: "", type: "needs_attention" }, { agent: 7, type: "active_long_running" }]) {
+    chat.clear();
+    chat.addChild(new CustomMessageComponent({ role: "custom", customType: "subagent_control_notice",
+      display: true, timestamp: 0, content: "Unknown notice", details: { event } },
+    () => new Text("Native control notice fallback", 0, 0)));
+    assert.match(render().join("\n"), /Native control notice fallback/);
+    assert.doesNotMatch(render().join("\n"), /Agent activity/);
+  }
+});
+
+test("malformed supervisor request details leave the native renderer in charge", (t) => {
+  const { chat, mount, render } = setup();
+  t.after(mount(parseSettings(undefined).frames));
+  const agent = "feature-coordinator";
+  const malformed = [
+    ...["id", "requestId", "replyHint", "requestBody", "runId", "childTarget"].map(key => ({ agent, [key]: 7 })),
+    { agent, expectsReply: "true" }, { agent, childIndex: "0" }, { agent, childIndex: Infinity },
+    { agent, reason: "unknown" }, Object.assign([], { agent }), { agent: "" },
+  ];
+  for (const details of malformed) {
+    chat.clear();
+    chat.addChild(new CustomMessageComponent({ role: "custom", customType: "subagent_supervisor_request",
+      display: true, timestamp: 0, content: "Malformed request text", details },
+    () => new Text("Native supervisor request fallback", 0, 0)));
+    const text = render().join("\n");
+    assert.match(text, /Native supervisor request fallback/, JSON.stringify(details));
+    assert.doesNotMatch(text, /Agent activity|feature-coordinator/);
+  }
 });
 
 function trackRenders(row: { render(width: number): string[] }) {
@@ -612,9 +787,9 @@ test("collapsed historical exchanges reuse the run while refreshing status, cont
     assert.doesNotMatch(updated, /Hidden report body/);
     assert.ok(count() > initial);
     const title = () => render().findIndex(line => line.includes("Report summary"));
-    assert.equal(mouse(title(), { x: 2 })?.handled, true);
+    assert.equal(mouse(title(), { x: 4 })?.handled, true);
     assert.match(render().join("\n"), /Hidden report body/);
-    assert.equal(mouse(title(), { x: 2 })?.handled, true);
+    assert.equal(mouse(title(), { x: 4 })?.handled, true);
     assert.doesNotMatch(render().join("\n"), /Hidden report body/);
     const cached = count();
     render();
@@ -722,8 +897,8 @@ test("skill and help notices expand independently by mouse and follow Ctrl+O", (
   assert.equal(mouse(heading("Skill invoked"), { x: 3 })?.handled, true);
   assert.match(text(), /▾ Skill invoked[\s\S]*Instructions: +Private skill instructions[\s\S]*Second paragraph/);
   assert.match(text(), /▸ I have received/);
-  assert.equal(mouse(render().findIndex(line => line.includes("▸ I have received")), { x: 3 })?.handled, true);
-  assert.match(text(), /▾ I have received[\s\S]*Second line of help/);
+  assert.equal(mouse(render().findIndex(line => line.includes("▸ I have received")), { x: 4 })?.handled, true);
+  assert.match(text(), /▾ I have received[\s\S]*Second line of help[\s\S]*Session: \/sessions\/worker\.jsonl/);
   assert.doesNotMatch(text(), /Preview:/);
   fitted();
   assert.equal(mouse(heading("Skill invoked"), { x: 3 })?.handled, true);

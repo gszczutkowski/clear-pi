@@ -125,6 +125,21 @@ test("export saves the cached detailed report without reads, UI changes or re-en
   } finally { h.dashboard.stop(); await rm(root, { recursive: true, force: true }); }
 });
 
+test("in-memory branch changes hide old data and reject a read started on another leaf", async () => {
+  const h = harness();
+  h.ctx.sessionManager.getSessionFile = () => undefined;
+  h.setView(savedRun("memory-A"));
+  try {
+    await h.start(); assert.match(h.rendered()!, /memory-A/);
+    const release = h.delayNextRead(), pending = h.command("refresh");
+    await Promise.resolve();
+    h.setLeaf("memory-B"); h.setView(savedRun("memory-B")); h.dashboard.update(h.ctx, true);
+    release(); await pending;
+    assert.doesNotMatch(h.rendered() ?? "", /memory-A/);
+    await h.command("refresh"); assert.match(h.rendered()!, /memory-B/);
+  } finally { h.dashboard.stop(); }
+});
+
 test("progress settings are independent, bounded and default-enabled", () => {
   assert.deepEqual(parseSettings(undefined).progress, defaultProgress);
   assert.deepEqual(parseSettings({ progress: { enabled: false, details: false, maxTasks: 5, maxRuns: 90 } }).progress,

@@ -19,7 +19,7 @@
     },
     "subagentMessage": {
       "enabled": true,
-      "title": "Message from {sender}",
+      "title": "{sender}",
       "color": "#D69E2E"
     }
   },
@@ -34,6 +34,10 @@
         "blocked": "󰍷", "skipped": "󰋼", "cancelled": "󰋼", "completed": "󰗡", "help_requested": "󰘥",
         "saved": "󰋼", "assigned": "󰝦", "unknown": "󰋼", "complete": "󰗡", "partial": "󰪡", "changes_required": "",
         "infrastructure_error": "󰗖"
+      },
+      "activity": {
+        "queued": "", "running": "", "complete": "", "failed": "", "partial": "",
+        "paused": "", "stopped": "", "rejected": "", "unknown": "?"
       },
       "roles": {
         "worker": { "normal": "󰢻", "problem": "󱏏" },

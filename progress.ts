@@ -1,7 +1,9 @@
 import { watch, type FSWatcher } from "node:fs";
 import { basename, join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
+import { matchesKey, truncateToWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import { createAsyncProgress } from "./async-progress.ts";
+import { activityComponent, activityScrollClick, renderActivity } from "./activity-view.ts";
 import { defaultProgress, defaultProgressIcons, type ProgressIcons, type ProgressOptions } from "./config.ts";
 import { createProgressReader, isProgressEntry, type ProgressChanges, type ProgressSnapshot, type ProgressWatch } from "./progress-data.ts";
 import { saveProgressExport } from "./progress-export.ts";
@@ -16,12 +18,13 @@ const summaryHint = "/clear-progress expand — summary · /clear-progress full 
 const empty: ProgressView = { title: null, tasks: [], unassigned: [] };
 
 type Manager = ExtensionContext["sessionManager"];
+const managerIds = new WeakMap<Manager, number>();
+let nextManagerId = 0;
 function branchPoint(manager: Manager) {
-  const id = manager.getHeader()?.id;
-  const file = manager.getSessionFile();
-  const scope = id && file ? JSON.stringify([id, manager.getSessionDir(), file]) : undefined;
-  const leaf = scope ? manager.getLeafId() : null;
-  return { manager, scope, leaf, key: scope ? JSON.stringify([scope, leaf]) : undefined };
+  if (!managerIds.has(manager)) managerIds.set(manager, ++nextManagerId);
+  const scope = JSON.stringify([managerIds.get(manager), manager.getHeader()?.id, manager.getSessionFile()]);
+  const leaf = manager.getLeafId?.() ?? null;
+  return { manager, scope, leaf, key: JSON.stringify([scope, leaf]) };
 }
 const branchKey = (manager: Manager) => branchPoint(manager).key;
 
@@ -43,7 +46,14 @@ interface DashboardDependencies {
 
 /** Presentation only: no transcript writes, tools, model requests, or control bus. */
 export function createProgressDashboard(pi: ExtensionAPI, dependencies: DashboardDependencies = {}) {
-  const readFactory = dependencies.createReader ?? createProgressReader;
+  const asyncProgress = dependencies.createReader ? undefined : createAsyncProgress(pi, () => { invalidate(); });
+  const readFactory = dependencies.createReader ?? (() => {
+    const legacy = createProgressReader();
+    return async (manager: Manager, changes?: ProgressChanges): Promise<ProgressSnapshot> => {
+      const native = await asyncProgress!.read(manager);
+      return native?.view.activity ? native : legacy(manager, changes, native?.view.incomplete);
+    };
+  });
   const renderReport = dependencies.render ?? renderProgress;
   let context: ExtensionContext | undefined;
   let options = { ...defaultProgress };
@@ -76,7 +86,8 @@ export function createProgressDashboard(pi: ExtensionAPI, dependencies: Dashboar
       const view = currentView();
       if (cache?.view === view && cache.width === width) return cache.lines;
       const limits = mode === "full" ? FULL_REPORT_LIMITS : options;
-      const lines = renderReport(view, width, { ...limits, details: mode === "full", compact: mode === "compact", icons, prepared: prepared(view) });
+      const lines = view.activity && mode !== "full" ? renderActivity(view, width, { ...limits, icons, height: mode === "compact" ? 10 : 1000 }).lines :
+        renderReport(view, width, { ...limits, details: mode === "full", compact: mode === "compact", icons, prepared: prepared(view) });
       if (mode === "compact" && lines.length) lines.push(truncateToWidth(summaryHint, width, ""));
       cache = { view, width, lines };
       return lines;
@@ -103,9 +114,15 @@ export function createProgressDashboard(pi: ExtensionAPI, dependencies: Dashboar
     // Replace herdr's plan summary, but leave the explicitly opened history tree alone.
     ctx.ui.setWidget("subagent-plan", undefined);
     if (mounted) return;
-    ctx.ui.setWidget(PROGRESS_WIDGET, (_tui, theme) => {
+    ctx.ui.setWidget(PROGRESS_WIDGET, (tui, theme) => {
       const rows = reportRows("compact");
-      return { render: (width: number) => rows(width).map(line => theme.fg("muted", line)), invalidate() {} };
+      const activity = activityComponent(currentView, () => ({ ...options, icons,
+        height: Math.max(4, Math.min(10, Math.floor((tui.terminal?.rows ?? 40) * 0.3))) }), () => tui.requestRender());
+      return {
+        render: (width: number) => (currentView().activity ? activity.render(width) : rows(width)).map(line => theme.fg("muted", line)),
+        handleMouse: event => currentView().activity ? activity.handleMouse?.(event) : undefined,
+        invalidate() { activity.invalidate(); },
+      };
     });
     mounted = true;
   };
@@ -226,7 +243,7 @@ export function createProgressDashboard(pi: ExtensionAPI, dependencies: Dashboar
         const next = await reader(manager, changes);
         if (!current()) return;
         const covered = options.enabled && observe(next.watches);
-        projection = { key: job.key, view: next.view, exportable: !!job.key, generation: job.generation, covered };
+        projection = { key: job.key, view: next.view, exportable: !!manager.getSessionFile() && !!manager.getHeader()?.id, generation: job.generation, covered };
         if (generation === job.generation) dirty = covered ? new Map() : undefined;
       } catch {
         if (!current()) return;
@@ -251,6 +268,7 @@ export function createProgressDashboard(pi: ExtensionAPI, dependencies: Dashboar
     inFlight = undefined;
     clearPending();
     clearWatchers();
+    asyncProgress?.stop();
     if (mounted) context?.ui.setWidget(PROGRESS_WIDGET, undefined);
     mounted = false;
     context = undefined;
@@ -300,6 +318,7 @@ export function createProgressDashboard(pi: ExtensionAPI, dependencies: Dashboar
         lifecycle++;
         inFlight = undefined;
         clearWatchers();
+        asyncProgress?.stop();
         dirty = undefined;
         if (projection) projection.covered = false;
         paint();
@@ -307,7 +326,9 @@ export function createProgressDashboard(pi: ExtensionAPI, dependencies: Dashboar
         return;
       }
       if (action === "compact" || action === "refresh") {
+        if (!options.enabled) asyncProgress?.start(ctx.sessionManager);
         options.enabled = true;
+        asyncProgress?.invalidate();
         read ??= readFactory();
         await refresh(false, true);
         return;
@@ -343,9 +364,17 @@ export function createProgressDashboard(pi: ExtensionAPI, dependencies: Dashboar
           let top = 0;
           let page = 1;
           let total = 0;
+          let header = "";
           return {
             invalidate() {},
             render(width: number) {
+              if (action === "expand" && currentView().activity) {
+                page = Math.max(3, Math.floor(tui.terminal.rows * 0.7) - 1);
+                const result = renderActivity(currentView(), width, { ...options, icons, height: page, top });
+                top = result.top; total = result.maxTop + page; header = result.lines[0] ?? "";
+                return [...result.lines.map(line => theme.fg("muted", line)),
+                  theme.fg("dim", truncateToWidth("Esc close · ↑↓ PgUp/PgDn Home/End", width, ""))];
+              }
               const lines = rows(width);
               total = lines.length;
               page = Math.max(0, Math.floor(tui.terminal.rows * 0.7) - 1);
@@ -365,9 +394,10 @@ export function createProgressDashboard(pi: ExtensionAPI, dependencies: Dashboar
               top = Math.max(0, Math.min(top, Math.max(0, total - page)));
               tui.requestRender();
             },
-            handleMouse(event: { type: string; wheelDelta?: number }) {
-              if (event.type !== "wheel") return;
-              top = Math.max(0, Math.min(top + Math.sign(event.wheelDelta ?? 0) * 3, Math.max(0, total - page)));
+            handleMouse(event: TuiMouseEvent) {
+              const delta = action === "expand" && currentView().activity ? activityScrollClick(header, event) : 0;
+              if (!delta && event.type !== "wheel") return;
+              top = Math.max(0, Math.min(top + (delta || Math.sign(event.wheelDelta ?? 0) * 3), Math.max(0, total - page)));
               tui.requestRender();
               return { handled: true };
             },
@@ -386,7 +416,7 @@ export function createProgressDashboard(pi: ExtensionAPI, dependencies: Dashboar
       icons = palette;
       requestRender = render;
       stopped = false;
-      if (options.enabled) read = readFactory();
+      if (options.enabled) { asyncProgress?.start(ctx.sessionManager); read = readFactory(); }
       return refresh();
     },
     update(ctx: ExtensionContext, force = false) { if (!stopped) { context = ctx; syncBranch(ctx.sessionManager, force); } },

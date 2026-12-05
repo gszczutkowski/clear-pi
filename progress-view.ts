@@ -1,14 +1,17 @@
 import { stripTerminalSequences, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { defaultProgressIcons, normalizeRoleKey, type ProgressIcons, type StatusIcon } from "./config.ts";
+import { defaultProgressIcons, normalizeRoleKey, roleIcon, type ProgressIcons, type StatusIcon } from "./config.ts";
 import { frameWidth } from "./frame-layout.ts";
 import { reportedOutcome } from "./progress-outcome.ts";
+import { activityState } from "./activity-view.ts";
 
-export interface ProgressView { title: string | null; tasks: ProgressTask[]; unassigned: ProgressRun[]; notice?: string; incomplete?: boolean }
+export interface ProgressView { title: string | null; tasks: ProgressTask[]; unassigned: ProgressRun[]; notice?: string; incomplete?: boolean; activity?: boolean }
 export interface ProgressTask { id: string; title: string; status: string; runs: ProgressRun[] }
 export interface ProgressRun {
   id: string; name: string; role: string; task: string; status: string;
   model?: string; thinking?: string; summary?: string; result?: string; historyExcerpt?: boolean;
   resultStatus?: string; children: ProgressRun[]; notice?: string;
+  kind?: "workflow"; taskId?: string; turns?: number; tokens?: number; durationMs?: number;
+  requestedModel?: string; acceptance?: string;
 }
 
 const MAX_DEPTH = 24;
@@ -54,7 +57,11 @@ function summaryBox(body: string[], width: number, counters: string): string[] {
 
 function deliveryStatus(status: string): StatusIcon {
   switch (status.trim().toUpperCase()) {
-    case "RESULT REPORTED": return "completed";
+    case "COMPLETE": case "COMPLETED": case "RESULT REPORTED": return "completed";
+    case "RUNNING": return "in_progress";
+    case "PENDING": case "QUEUED": return "pending";
+    case "FAILED": return "failed";
+    case "PARTIAL": return "partial";
     case "FAILURE REPORTED": return "infrastructure_error";
     case "HELP REQUESTED": return "help_requested";
     case "SAVED": return "saved";
@@ -63,10 +70,6 @@ function deliveryStatus(status: string): StatusIcon {
   }
 }
 const labelStatus = (status: string) => status.replaceAll("_", " ");
-const aliases = new Map(Object.entries({
-  "feature-coordinator": "coordinator", implementer: "worker", implementation: "worker",
-  test: "tester", "ui-tester": "tester", "visual-tester": "tester", "tester/ui-tester": "tester", review: "reviewer",
-}));
 const isCoordinator = (role: string) => role === "coordinator" || role === "feature-coordinator";
 
 interface Node {
@@ -140,10 +143,7 @@ const outcomeOf = (run: ProgressRun) => {
   return reportedOutcome(run.resultStatus, result && stripTerminalSequences(result), run.historyExcerpt);
 };
 function roleMark(node: Node, icons: ProgressIcons, problem: boolean): string {
-  const { roles } = icons;
-  const key = Object.hasOwn(roles, node.role) ? node.role : aliases.get(node.role) ?? "other";
-  const pair = Object.hasOwn(roles, key) ? roles[key] : roles.other;
-  return problem ? pair.problem : pair.normal;
+  return roleIcon(icons.roles, node.role, problem);
 }
 const hasProblem = (node: Node, outcome: ReturnType<typeof outcomeOf>) =>
   node.delivery === "infrastructure_error" || node.delivery === "help_requested" || (outcome !== undefined && outcome !== "complete");
@@ -268,7 +268,7 @@ function fullField(label: string, value: string, width: number): string[] {
   const lines = stripTerminalSequences(value).split(/\r?\n/).flatMap(line => text(clean(line) || " ", width - head.length));
   return lines.map((line, index) => `${index ? " ".repeat(head.length) : head}${line}`);
 }
-function fullRun(node: Node, width: number, icons: ProgressIcons, portable: boolean, parent?: string, children: string[] = []): string[] {
+function fullRun(node: Node, width: number, icons: ProgressIcons, portable: boolean, parent?: string, children: string[] = [], activity = false): string[] {
   const { run } = node;
   const available = inside(width);
   const outcome = outcomeOf(run);
@@ -285,12 +285,14 @@ function fullRun(node: Node, width: number, icons: ProgressIcons, portable: bool
   if (parent) content.push(...fullField("Parent", parent, available));
   const result = run.result ?? run.summary;
   if (result) content.push(...fullField(run.historyExcerpt ? "Excerpt" : "Result", result, available));
+  if (run.acceptance) content.push(...fullField("Acceptance", run.acceptance, available));
   if (run.notice) content.push(...fullField("Notice", run.notice, available));
   if (outcome || node.delivery === "completed") {
     content.push(...fullField("Outcome", outcome ? statusText(outcome, icons, portable) : "not recorded", available));
   }
   append(content, children);
-  append(content, fullField("Delivery", statusText(node.delivery, icons, portable), available));
+  const delivery = activity ? prefix(portable ? "" : icons.activity[activityState(run.status)], clean(run.status).toLowerCase()) : statusText(node.delivery, icons, portable);
+  append(content, fullField("Delivery", delivery, available));
   return box(title, content, width, inline ? metadata : "");
 }
 function countRuns(tree: Tree): string {
@@ -329,7 +331,7 @@ function detailedReport(report: PreparedProgress, width: number, maxTasks: numbe
       const flattenChildren = flat || inside(available) < MIN_NESTED_CARD_WIDTH;
       const children = flattenChildren ? [] : renderNodes(node.children, inside(available), false);
       lines.push("");
-      append(lines, fullRun(node, available, icons, portable, parent, children));
+      append(lines, fullRun(node, available, icons, portable, parent, children, !!view.activity));
       if (flattenChildren && node.children.length) append(lines, renderNodes(node.children, available, true, runName(node.run)));
     }
     return lines;

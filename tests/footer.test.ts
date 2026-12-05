@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { CONFIG_DIR_NAME } from "@earendil-works/pi-coding-agent";
 import { stripVTControlCharacters as strip } from "node:util";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import clearPi from "../index.ts";
@@ -23,7 +26,7 @@ function harness() {
   let component: any;
   const data = { getGitBranch: () => branch, getExtensionStatuses: () => statuses,
     onBranchChange: (cb: () => void) => { branchChanged = cb; return () => { unsubscribed++; }; } };
-  const ctx: any = { mode: "tui", hasUI: true, cwd: "E:/Repositories/界面", thinkingLevel: "high",
+  const ctx: any = { mode: "tui", hasUI: true, isProjectTrusted: () => false, cwd: "E:/Repositories/界面", thinkingLevel: "high",
     model: { provider: "openai-codex", id: "gpt-mock" }, getContextUsage: () => ({ percent: 12.5, tokens: 125, contextWindow: 1000 }),
     sessionManager: { getBranch: () => [assistant] },
     modelRegistry: { getProviderAuth: async () => undefined },
@@ -61,6 +64,28 @@ test("questionnaire is registered only when an interactive TUI session starts", 
       assert.deepEqual(h.tools, mode === "tui" ? ["clear_pi_questionnaire"] : []);
     } finally { h.events.get("session_shutdown")!({}, ctx); }
   }
+});
+
+test("trusted project questionnaire override controls registration on startup and reload", async () => {
+  const directory = mkdtempSync(join(process.cwd(), ".test-project-questionnaire-"));
+  const configDirectory = join(directory, CONFIG_DIR_NAME);
+  mkdirSync(configDirectory);
+  try {
+    for (const reason of ["startup", "reload"]) {
+      for (const trusted of [false, true]) {
+        for (const enabled of [false, true]) {
+          writeFileSync(join(configDirectory, "clear-pi.json"), JSON.stringify({ questionnaire: enabled }));
+          const h = harness();
+          h.ctx.cwd = directory;
+          h.ctx.isProjectTrusted = () => trusted;
+          try {
+            await h.events.get("session_start")!({ reason }, h.ctx);
+            assert.deepEqual(h.tools, trusted && !enabled ? [] : ["clear_pi_questionnaire"]);
+          } finally { h.events.get("session_shutdown")!({}, h.ctx); }
+        }
+      }
+    }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
 test("footer, summary and full report share configured runtime symbols; HTML uses labels", () => {

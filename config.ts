@@ -7,7 +7,7 @@ const frames: Record<FrameKind, FrameOptions> = {
   userPrompt: { enabled: true, title: "User prompt", color: "#595959" },
   agentActivity: { enabled: true, title: "Agent activity", color: "#4DA3FF" },
   agentAnswer: { enabled: true, title: "Agent answer", color: "#2F9E5D" },
-  subagentMessage: { enabled: true, title: "Message from {sender}", color: "#D69E2E" },
+  subagentMessage: { enabled: true, title: "{sender}", color: "#D69E2E" },
 };
 export type TranscriptNotices = Record<"skill" | "help", FrameOptions>;
 export const defaultTranscriptNotices: TranscriptNotices = {
@@ -39,6 +39,10 @@ export const defaultStatusIcons = {
   infrastructure_error: "󰗖",
 };
 export type StatusIcon = keyof typeof defaultStatusIcons;
+export const defaultActivityIcons = {
+  queued: "\uF10C", running: "\uF01D", complete: "\uF05D", failed: "\uF05C",
+  partial: "\uF042", paused: "\uF28C", stopped: "\uF28E", rejected: "\uF05E", unknown: "?",
+};
 export interface RoleIcons { normal: string; problem: string }
 const defaultRoleIcons = {
   worker: { normal: "󰢻", problem: "󱏏" }, tester: { normal: "󰂕", problem: "󱏵" },
@@ -50,12 +54,13 @@ export interface ProgressIcons {
   main: string; agents: string; info: string; runtime: string; checked: string; unchecked: string;
   model: string; thinking: string;
   status: Record<StatusIcon, string>;
+  activity: typeof defaultActivityIcons;
   roles: Readonly<Record<string, RoleIcons>>;
 }
 export const defaultProgressIcons = {
   main: "󰙅", agents: "󱙺", info: "󰋼", runtime: "\u{F17A9}", checked: "\u{F0C52}", unchecked: "\u{F0131}",
   model: defaultFooter.model.icon, thinking: defaultFooter.thinking.icon,
-  status: defaultStatusIcons, roles: defaultRoleIcons,
+  status: defaultStatusIcons, activity: defaultActivityIcons, roles: defaultRoleIcons,
 } satisfies ProgressIcons;
 export const defaultJobDone = { enabled: true, soundPath: "sounds/task-done.wav" };
 export type JobDoneOptions = typeof defaultJobDone;
@@ -84,10 +89,23 @@ export function normalizeRoleKey(role: string): string {
   return role.trim().toLowerCase().replace(/[ _]+/g, "-");
 }
 
+const roleAliases = new Map(Object.entries({
+  "feature-coordinator": "coordinator", implementer: "worker", implementation: "worker",
+  test: "tester", "ui-tester": "tester", "visual-tester": "tester", "tester/ui-tester": "tester", review: "reviewer",
+}));
+export function roleIcon(roles: ProgressIcons["roles"], key: string, problem: boolean): string {
+  const resolved = Object.hasOwn(roles, key) ? key : roleAliases.get(key) ?? "other";
+  const pair = Object.hasOwn(roles, resolved) ? roles[resolved] : roles.other;
+  return problem ? pair.problem : pair.normal;
+}
+
 function parseProgressIcons(value: unknown, footer: FooterOptions): ProgressIcons {
   const input = record(value);
   const defaults = defaultProgressIcons;
   const statusInput = record(input.status);
+  const activityInput = record(input.activity);
+  const activity = { ...defaultActivityIcons };
+  for (const key of Object.keys(activity) as (keyof typeof activity)[]) activity[key] = icon(activityInput[key], activity[key], 1);
   const status = { ...defaultStatusIcons };
   for (const key of Object.keys(status) as StatusIcon[]) status[key] = icon(statusInput[key], status[key], 1);
   const roles: Record<string, RoleIcons> = { ...defaultRoleIcons };
@@ -103,7 +121,7 @@ function parseProgressIcons(value: unknown, footer: FooterOptions): ProgressIcon
     main: icon(input.main, defaults.main, 1), agents: icon(input.agents, defaults.agents, 1),
     info: icon(input.info, defaults.info, 1), runtime: icon(input.runtime, defaults.runtime, 1),
     checked: icon(input.checked, defaults.checked, 1), unchecked: icon(input.unchecked, defaults.unchecked, 1),
-    model: footer.model.icon, thinking: footer.thinking.icon, status, roles,
+    model: footer.model.icon, thinking: footer.thinking.icon, status, activity, roles,
   };
 }
 
@@ -185,11 +203,32 @@ function unknownSettings(input: Record<string, unknown>): string | undefined {
   const icons = record(progress.icons);
   check(icons, Object.keys(defaultProgressIcons).filter(key => key !== "model" && key !== "thinking"), "progress.icons.");
   check(icons.status, Object.keys(defaultStatusIcons), "progress.icons.status.");
+  check(icons.activity, Object.keys(defaultActivityIcons), "progress.icons.activity.");
   for (const [role, fields] of Object.entries(record(icons.roles)).slice(0, 100)) {
     if (/^[a-z0-9][a-z0-9-]{0,59}$/.test(normalizeRoleKey(role))) check(fields, ["normal", "problem"], `progress.icons.roles.${normalizeRoleKey(role)}.`);
     else { count++; if (examples.length < 4) examples.push("progress.icons.roles.(invalid role)"); }
   }
   return count ? `clear-pi: unknown config keys ignored: ${examples.join(", ")}${count > examples.length ? ` (+${count - examples.length} more)` : ""}` : undefined;
+}
+
+// Only questionnaire can be overridden locally; other settings remain extension-wide.
+export function loadProjectSettings(settings: Settings, path: string): { settings: Settings; warning?: string } {
+  try {
+    const value = JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("expected object");
+    const warnings: string[] = [];
+    if (Object.keys(value).some(key => key !== "questionnaire")) warnings.push("unknown config keys ignored");
+    if (Object.hasOwn(value, "questionnaire") && typeof value.questionnaire !== "boolean") {
+      warnings.push("questionnaire must be a boolean; using extension-wide value");
+    }
+    return {
+      settings: typeof value.questionnaire === "boolean" ? { ...settings, questionnaire: value.questionnaire } : settings,
+      warning: warnings.length ? `clear-pi: project clear-pi.json: ${warnings.join("; ")}` : undefined,
+    };
+  } catch (error) {
+    return { settings, warning: (error as NodeJS.ErrnoException).code === "ENOENT" ? undefined
+      : "clear-pi: cannot load project clear-pi.json; using extension-wide settings" };
+  }
 }
 
 export function loadSettings(url = new URL("./config.json", import.meta.url)): { settings: Settings; warning?: string } {
