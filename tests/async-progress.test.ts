@@ -24,6 +24,63 @@ test("foreground native results rebuild flat rows and retain real acceptance ind
   assert.equal(data.view.unassigned[0].result, "Report");
 });
 
+test("coordinated native results distinguish work, execution and report acceptance", async () => {
+  const cases = [
+    { id: "fail", structuredOutput: { status: "failed", summary: "Selection failed" } },
+    { id: "partial", structuredOutput: { status: "partial", summary: "Only local checks completed" } },
+    { id: "reject", structuredOutput: { status: "rejected" }, acceptance: { status: "attested" } },
+    { id: "change", agent: "reviewer", structuredOutput: { status: "changes_required", summary: "Adjust the diagnostic" } },
+    { id: "pass", agent: "tester", structuredOutput: { status: "passed", summary: "Diagnostic repair only" }, acceptance: { status: "rejected" } },
+    { id: "missing", progressText: "STATUS: COMPLETE", acceptance: { status: "attested" }, structuredOutputPath: "/untrusted/report.json" },
+    { id: "queued", execution: { status: "queued" } },
+    { id: "running", execution: { status: "running" }, finalOutput: "VERDICT: PASS" },
+    { id: "paused", execution: { status: "paused" }, structuredOutput: { status: "complete" } },
+    { id: "stopped", execution: { status: "stopped" } },
+  ];
+  const children = cases.map(c => ({ ...source, ...c, label: c.id, exitCode: 0 }));
+  const data = await readAsyncProgress(manager({ mode: "single", runId: "coord", results: [{
+    agent: "feature-coordinator", sessionName: "Feature", exitCode: 0, structuredOutput: { status: "failed" }, acceptance: { status: "rejected" }, children,
+  }] }), new Map());
+  const report = activityRows(data!.view);
+  assert.deepEqual([report.features, report.steps, report.done], [1, 10, 6]);
+  assert.deepEqual(data!.watches, []);
+  assert.deepEqual(report.rows, [
+    " 󰒍 Feature · acceptance: rejected",
+    " ├─ 󰢻 fail · Selection failed · model · high · 2 turns · 5.9k token · 1m0s",
+    " ├─ 󰢻 partial · Only local checks completed · model · high · 2 turns · 5.9k token · 1m0s",
+    " ├─ 󰢻 reject · odrzucono · model · high · 2 turns · 5.9k token · 1m0s",
+    "󰝶 ├─ 󰛐 change · Adjust the diagnostic · model · high · 2 turns · 5.9k token · 1m0s",
+    " ├─ 󰂕 pass · Diagnostic repair only · model · high · 2 turns · 5.9k token · 1m0s · acceptance: rejected",
+    "? ├─ 󰢻 missing · wynik nieodnotowany · model · high · 2 turns · 5.9k token · 1m0s",
+    " ├─ 󰢻 queued · model · high · 2 turns · 5.9k token · 1m0s",
+    " ├─ 󰢻 running · model · high · 2 turns · 5.9k token · 1m0s",
+    " ├─ 󰢻 paused · model · high · 2 turns · 5.9k token · 1m0s",
+    "? └─ 󰢻 stopped · wynik nieodnotowany · model · high · 2 turns · 5.9k token · 1m0s",
+  ]);
+});
+
+test("explicit final verdicts preserve scope; unrelated checks and unfinished reports do not become outcomes", async () => {
+  const cases = [
+    ["inline", { finalOutput: "**STATUS: PARTIAL — candidate excluded.** Other checks passed." }, "", "candidate excluded."],
+    ["mixed", { finalOutput: "## Result\n\n**Diagnostic checks: PASSED. Candidate qualification: FAILED** — expected rejection." }, "", "Diagnostic checks: PASSED; Candidate qualification: FAILED"],
+    ["multiline", { finalOutput: "## Wynik\n\nDiagnostics: PASSED\nCandidate: REJECTED\n## Supporting tests\nValidation: FAILED" }, "", "Diagnostics: PASSED; Candidate: REJECTED"],
+    ["scoped review", { finalOutput: "## Verdict: PASS — diagnostic repair only\n\nThe candidate still failed qualification." }, "", "diagnostic repair only"],
+    ["review", { finalOutput: "Saved evidence.\n\n**NEEDS CHANGES:** redo calibration" }, "󰝶", "redo calibration"],
+    ["formatted verdict", { finalOutput: "Notes.\n**Verdict:** `NEEDS CHANGES` — refine evidence" }, "󰝶", "refine evidence"],
+    ["prose", { finalOutput: "Tests mention PASS, the candidate should FAIL.\n## Checks\nDiagnostic tests: PASSED" }, "?", "wynik nieodnotowany"],
+    ["fence", { finalOutput: "```md\n**VERDICT:** APPROVED\n```" }, "?", "wynik nieodnotowany"],
+    ["crossing a fence", { finalOutput: "## Verdict:\n```md\nexample\n```\nAPPROVED" }, "?", "wynik nieodnotowany"],
+    ["unfinished", { finalOutput: "VERDICT: PASS", outputPartial: true }, "?", "wynik nieodnotowany"],
+  ] as const;
+  const children = cases.map(([label, output], i) => ({ id: `step-${i}`, label, ...source, ...output }));
+  const data = await readAsyncProgress(manager({ mode: "single", runId: "coord", results: [{ agent: "coordinator", exitCode: 0, children }] }), new Map());
+  const { rows, done } = activityRows(data!.view);
+  assert.equal(done, cases.length);
+  for (const [index, [label, , mark, description]] of cases.entries()) {
+    assert.ok(rows[index + 1].startsWith(`${mark} ${index < cases.length - 1 ? "├─" : "└─"} 󰢻 ${label} · ${description} · model`), rows[index + 1]);
+  }
+});
+
 test("foreground initial exit0 never completes running, interrupted, detached or unknown partial results", async () => {
   for (const [extra, expected] of [
     [{ progress: { status: "running", durationMs: 1200 } }, "running"],

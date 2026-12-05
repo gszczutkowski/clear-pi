@@ -1,6 +1,7 @@
 import { stripTerminalSequences, truncateToWidth, visibleWidth, type Component, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { defaultProgressIcons, normalizeRoleKey, roleIcon, type ProgressIcons } from "./config.ts";
 import { frameWidth } from "./frame-layout.ts";
+import type { WorkOutcome } from "./progress-outcome.ts";
 import type { ProgressRun, ProgressView } from "./progress-view.ts";
 
 export const ACTIVITY_TITLE = "Async activity 󰁝 󰁅";
@@ -23,21 +24,26 @@ export function activityState(status: string): keyof ProgressIcons["activity"] {
   }
 }
 
+const workLabel = {
+  complete: "wynik pozytywny", failed: "niepowodzenie", partial: "wynik częściowy", rejected: "odrzucono",
+  blocked: "zablokowano", not_verified: "niezweryfikowano", changes_required: "wymagane zmiany", stopped: "zatrzymano",
+} satisfies Record<WorkOutcome["status"], string>;
+
 export function activityRows(view: ProgressView, icons: ProgressIcons = defaultProgressIcons, maxTasks = 100, maxRuns = 100) {
-  type Entry = { run: ProgressRun; children: Entry[]; taskId: string };
+  type Entry = { run: ProgressRun; children: Entry[]; taskId: string; underCoordinator: boolean };
   const seen = new Set<string>(), features = new Set<string>();
   let incomplete = !!view.incomplete, steps = 0, done = 0, total = 0;
-  function tree(runs: ProgressRun[], taskId?: string, depth = 0): Entry[] {
+  function tree(runs: ProgressRun[], taskId?: string, depth = 0, underCoordinator = false): Entry[] {
     const result: Entry[] = [];
     for (const run of runs) {
       if (seen.has(run.id) || depth >= 24 || seen.size >= 2000) { incomplete = true; continue; }
       seen.add(run.id);
-      if (run.kind === "workflow") { result.push(...tree(run.children, taskId, depth + 1)); continue; }
-      const assignment = run.taskId ?? taskId ?? run.id;
-      if (coordinatorRole(run.role)) features.add(assignment);
+      if (run.kind === "workflow") { result.push(...tree(run.children, taskId, depth + 1, underCoordinator)); continue; }
+      const assignment = run.taskId ?? taskId ?? run.id, coord = coordinatorRole(run.role);
+      if (coord) features.add(assignment);
       else { steps++; if (activityState(run.status) === "complete") done++; }
       total++;
-      result.push({ run, taskId: assignment, children: tree(run.children, taskId, depth + 1) });
+      result.push({ run, taskId: assignment, underCoordinator, children: tree(run.children, taskId, depth + 1, underCoordinator || coord) });
     }
     return result;
   }
@@ -73,8 +79,16 @@ export function activityRows(view: ProgressView, icons: ProgressIcons = defaultP
   function emit(entries: Entry[], prefix = "", nested = false) {
     for (const [index, entry] of entries.entries()) {
       const { run } = entry, coord = coordinatorRole(run.role), last = index === entries.length - 1;
-      const state = activityState(run.status), role = normalizeRoleKey(run.role), mark = icons.activity[state];
+      const state = activityState(run.status), role = normalizeRoleKey(run.role);
+      const showWork = entry.underCoordinator && !coord && state !== "queued" && state !== "running" && state !== "paused";
+      const outcome = showWork ? run.workOutcome : undefined;
+      const outcomeState = outcome?.status === "blocked" || outcome?.status === "not_verified" ? "partial" : outcome?.status;
+      const mark = icons.activity[showWork ? outcomeState ?? "unknown" : state];
       const fields = [clean(run.name || run.task || run.id)];
+      if (showWork) {
+        const explanation = outcome && stripTerminalSequences(fit(clean(outcome.explanation).replace(/\s+/gu, " "), 96));
+        fields.push(explanation || (outcome ? workLabel[outcome.status] : "wynik nieodnotowany"));
+      }
       if (!coord) {
         const normalized = (model: string) => clean(model).replace(/:(off|minimal|low|medium|high|xhigh|max)$/, "");
         const short = (model: string) => normalized(model).split("/").at(-1)!;
@@ -88,7 +102,7 @@ export function activityRows(view: ProgressView, icons: ProgressIcons = defaultP
         if (count(run.tokens) && (state !== "queued" || run.tokens! > 0)) fields.push(`${shortCount(run.tokens!)} token`);
         if (count(run.durationMs)) fields.push(duration(run.durationMs!));
       }
-      if (run.acceptance === "rejected" && state !== "rejected") fields.push("acceptance: rejected");
+      if (run.acceptance === "rejected" && (showWork || state !== "rejected")) fields.push("acceptance: rejected");
       if (run.notice) fields.push(clean(run.notice));
       const branch = nested ? prefix + (last ? "└─ " : "├─ ") : "";
       const leading = features.size ? `${branch}${roleIcon(icons.roles, role, false)} ` : `${clean(run.role)} · `;

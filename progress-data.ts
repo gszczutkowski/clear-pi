@@ -47,7 +47,7 @@ function sameFile(a: BigIntStats, b: BigIntStats): boolean {
 }
 
 // Bound both the read size and concurrent file handles. Reject files that changed mid-read.
-export async function readProgressArtifact(path: string, max: number, observed?: BigIntStats): Promise<unknown> {
+export async function readProgressText(path: string, max: number, observed?: BigIntStats): Promise<string> {
   observed ??= await lstat(path, { bigint: true });
   if (!observed.isFile() || observed.size > max) throw new Error("Invalid artifact");
   const file = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
@@ -62,8 +62,12 @@ export async function readProgressArtifact(path: string, max: number, observed?:
       offset += bytesRead;
     }
     if (!sameFile(before, await file.stat({ bigint: true }))) throw new Error("Artifact changed during read");
-    return JSON.parse(bytes.toString("utf8"));
+    return bytes.toString("utf8");
   } finally { await file.close(); }
+}
+
+export async function readProgressArtifact(path: string, max: number, observed?: BigIntStats): Promise<unknown> {
+  return JSON.parse(await readProgressText(path, max, observed));
 }
 
 type CachedEvent = { info: BigIntStats; event: RecordData; time: number };

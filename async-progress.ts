@@ -3,7 +3,9 @@ import { realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI, ExtensionContext, ToolExecutionEndEvent, ToolExecutionUpdateEvent } from "@earendil-works/pi-coding-agent";
 import { safeTitle } from "./config.ts";
+import { createAsyncHistory } from "./async-history.ts";
 import { readProgressArtifact, type ProgressSnapshot } from "./progress-data.ts";
+import { activityWorkOutcome } from "./progress-outcome.ts";
 import type { ProgressRun, ProgressView } from "./progress-view.ts";
 
 type Manager = ExtensionContext["sessionManager"];
@@ -47,6 +49,10 @@ function runFields(source: Data, fallback: string): ProgressRun {
     durationMs: number(source.durationMs ?? source.activity?.durationMs ?? source.progress?.durationMs ?? source.progressSummary?.durationMs) ?? (terminal(state) && number(source.startedAt) !== undefined && number(source.endedAt) !== undefined && source.endedAt >= source.startedAt ? source.endedAt - source.startedAt : undefined),
     acceptance: text(source.acceptance?.status), taskId: text(source.planTask?.taskId),
     result: typeof source.finalOutput === "string" ? source.finalOutput.slice(0, 4096) : undefined,
+    workOutcome: !source.activityPartial ? activityWorkOutcome(
+      source.structuredOutputFailed ? undefined : source.structuredOutput,
+      !source.outputPartial && (source.outputState === undefined || source.outputState === "present") ? source.finalOutput ?? source.output : undefined,
+    ) : undefined,
     summary: text(source.progressText), notice: source.error ? "execution error" : undefined,
   };
 }
@@ -54,6 +60,7 @@ const merge = (a: ProgressRun, b: ProgressRun): ProgressRun => {
   const defined = Object.fromEntries(Object.entries(b).filter(([k, v]) => v !== undefined && v !== "" && k !== "children"));
   if (b.role === "unknown") delete defined.role;
   if (b.status === "unknown") delete defined.status;
+  if (a.workOutcome?.structured && !b.workOutcome?.structured) delete defined.workOutcome;
   return { ...a, ...defined, children: a.children };
 };
 
@@ -112,11 +119,13 @@ export async function readAsyncProgress(manager: Manager, live: ReadonlyMap<stri
     }
     for (const nested of list(child.children)) summary(nested, child.id, depth + 1);
   }
-  function details(d: Data, call: string) {
+  function details(d: Data, call: string, parentKey?: string) {
     if (!obj(d)) return;
+    const admitted = new Set<string>();
+    const admitRoot = (key: string) => { admitted.add(key); if (parentKey) attach(key, parentKey); else roots.add(key); };
     const rootId = launchId(d.runId) ? d.runId : launchId(d.asyncId) ? d.asyncId : undefined;
     if (rootId) {
-      roots.add(rootId); modern = true;
+      admitRoot(rootId); modern = true;
       const root = upsert(rootId, { state: d.state });
       // Group receipts carry no agent; real children come from results, RPC or the artifact.
       if (root && groupMode(d.mode)) root.kind = "workflow";
@@ -128,7 +137,7 @@ export async function readAsyncProgress(manager: Manager, live: ReadonlyMap<stri
       modern = true;
       const wrapper = upsert(parent, { label: "Workflow", state: d.workflowChildren?.workflowState ?? d.state });
       if (wrapper) wrapper.kind = "workflow";
-      roots.add(parent);
+      admitRoot(parent);
     }
     for (const child of children) if (launchId(child.runId) && typeof child.childId === "string") aliases.set(`${parent}:${child.childId}`, child.runId);
     for (const [index, result] of list(d.results).entries()) {
@@ -141,13 +150,13 @@ export async function readAsyncProgress(manager: Manager, live: ReadonlyMap<stri
       const status = result.execution?.status ?? (result.detached || result.interrupted ? "unknown" : result.timedOut ? "failed" : result.stopped ? "stopped" :
         result.status ?? result.state ?? result.progress?.status ??
         (d.activityPartial ? "unknown" : result.exitCode === 0 ? "complete" : typeof result.exitCode === "number" ? "failed" : "unknown"));
-      if (!upsert(key, { ...result, status }, result.execution?.status ? 4 : 2)) continue;
+      if (!upsert(key, { ...result, status, activityPartial: d.activityPartial }, result.execution?.status ? 4 : 2)) continue;
       if (typeof result.workflowKey === "string") aliases.set(`${parent}:${result.workflowKey}`, key);
       for (const child of list(result.children)) summary(child, key);
       if (nodes.get(parent)?.kind === "workflow" && key !== parent) {
         parents.set(key, parent);
         if (launchId(result.runId)) materialized.add(key);
-      } else roots.add(key);
+      } else admitRoot(key);
       if (obj(result.artifactPaths)) {
         // Output paths are display references, never authority to read another session.
         const node = nodes.get(key);
@@ -164,7 +173,7 @@ export async function readAsyncProgress(manager: Manager, live: ReadonlyMap<stri
     for (const notice of list(d.runs)) {
       const key = launchId(notice.runId) ? notice.runId : launchId(notice.workflowRunId) ? notice.workflowRunId : undefined;
       if (!key) continue;
-      modern = true; roots.add(key);
+      modern = true; admitRoot(key);
       const node = upsert(key, { agent: notice.agent, state: notice.status });
       if (typeof notice.asyncDir === "string" && isAbsolute(notice.asyncDir) && basename(notice.asyncDir) === key) directories.set(key, notice.asyncDir);
       // Notifications omit mode; multi-agent runners publish an aggregate agent label instead.
@@ -179,6 +188,7 @@ export async function readAsyncProgress(manager: Manager, live: ReadonlyMap<stri
         if (launchId(child.runId)) materialized.add(childKey);
       }
     }
+    return admitted;
   }
   /** Status replies may describe any visible run, so they only refresh runs this branch already holds. */
   function enrich(d: Data) {
@@ -281,6 +291,7 @@ export async function readAsyncProgress(manager: Manager, live: ReadonlyMap<stri
   for (const source of publicRoots) if (id(source.id) && roots.has(source.id) && !liveLane(source)) publicNode(source, source.id);
 
   const loaded = new Set<string>();
+  const history = createAsyncHistory(manager.getSessionFile(), watches);
   async function artifact(key: string, directory: string, parent?: string, depth = 0, ownerSession?: string, nestedBase?: string, allowedBase?: string) {
     if (loaded.has(key)) return;
     if (loaded.size >= 100 || depth >= 24) { incomplete = true; return; }
@@ -304,7 +315,7 @@ export async function readAsyncProgress(manager: Manager, live: ReadonlyMap<stri
         const stepKey = wrapper ? launchId(step.runId) ? step.runId : `${key}:${step.workflowKey || indexed}` : key;
         const alias = `${key}:${step.workflowKey || step.runId || indexed}`;
         targets.set(alias, targets.has(alias) && targets.get(alias) !== stepKey ? null : stepKey);
-        return { step, stepKey, indexed: `${key}:${indexed}` };
+        return { step, stepKey, childIndex: number(step.index) ?? index, indexed: `${key}:${indexed}` };
       });
       for (const [alias, target] of targets) if (target && target === aliases.get(alias)) confirmedAliases.set(alias, target);
       for (const { source, depth: laneDepth } of deferredLanes.get(key) ?? []) {
@@ -322,7 +333,7 @@ export async function readAsyncProgress(manager: Manager, live: ReadonlyMap<stri
         for (const [child, parentKey] of parents) if (parentKey === alias) parents.set(child, target ?? key);
         nodes.delete(alias); parents.delete(alias); stateEvidence.delete(alias);
       }
-      for (const { step, stepKey } of steps) {
+      for (const { step, stepKey, childIndex } of steps) {
         const artifactAt = number(step.endedAt) ?? (wrapper ? undefined : number(s.endedAt)) ??
           number(step.lastActivityAt) ?? (wrapper ? undefined : number(s.lastUpdate)) ?? number(step.startedAt);
         const node = upsert(stepKey, { ...step, status: step.status ?? s.state }, step.execution?.status ? 4 : 3, { artifactAt });
@@ -333,6 +344,19 @@ export async function readAsyncProgress(manager: Manager, live: ReadonlyMap<stri
         }
         if (stepKey === key) node.kind = undefined;
         if (step.async === true && launchId(step.runId) && step.runId !== key) await artifact(step.runId, join(dirname(directory), step.runId), key, depth + 1, undefined, nestedBase, dirname(directory));
+        // Run-local transcripts scope receipts even when resume reuses an older canonical session.
+        try {
+          const saved = await history(key, step, childIndex);
+          if (terminal(node.status) && node.status !== "paused" && !node.workOutcome?.structured) {
+            node.workOutcome = activityWorkOutcome(step.structuredOutputFailed ? undefined : saved.structuredOutput, saved.report) ?? node.workOutcome;
+          }
+          for (const receipt of saved.receipts) {
+            for (const child of details(receipt.details, receipt.call, stepKey) ?? []) {
+              const childDirectory = directories.get(child);
+              if (childDirectory) await artifact(child, childDirectory, stepKey, depth + 1, step.sessionFile, undefined, dirname(directory));
+            }
+          }
+        } catch { incomplete = true; }
         const inferred = [...snapshotRuns].filter(child => parents.get(child) === stepKey && /^[a-zA-Z0-9_-]+$/.test(child))
           .map(child => ({ id: child, asyncDir: join(nestedBase!, child) }));
         for (const child of [...list(step.children), ...(!wrapper ? list(s.nestedChildren) : []), ...inferred]) {

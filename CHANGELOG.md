@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.3.1]
+
+- Recover nested subagents beneath revived coordinators when upstream summaries omit children, using run-scoped launch receipts without mixing historical sessions or duplicating RPC entries.
+- Watch recovered child statuses and bounded, explicitly referenced history; mark unavailable or invalid evidence incomplete while keeping execution and acceptance separate.
+- Show recorded work outcomes and short explanations for coordinated subagents in Async activity, without treating normal process exit as task success or changing execution counters.
+
 ## [2.3.0]
 
 - Add an Async activity summary for current pi-subagents metadata and public observer RPC, with coordinator trees, flat agent rows, consistent execution counters and recorded runtime metrics.

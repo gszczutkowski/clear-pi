@@ -41,7 +41,7 @@ export const defaultStatusIcons = {
 export type StatusIcon = keyof typeof defaultStatusIcons;
 export const defaultActivityIcons = {
   queued: "\uF10C", running: "\uF01D", complete: "\uF05D", failed: "\uF05C",
-  partial: "\uF042", paused: "\uF28C", stopped: "\uF28E", rejected: "\uF05E", unknown: "?",
+  partial: "\uF042", paused: "\uF28C", stopped: "\uF28E", rejected: "\uF05E", changes_required: "\u{F0776}", unknown: "?",
 };
 export interface RoleIcons { normal: string; problem: string }
 const defaultRoleIcons = {
