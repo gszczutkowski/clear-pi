@@ -1,44 +1,127 @@
 import * as Pi from "@earendil-works/pi-coding-agent";
 import { noticeCard, noticePreview, type NoticeContent } from "./notice-cards.ts";
-import { Container, foregroundAnsi, getTerminalColorMode, Markdown, parseColor, stripTerminalSequences, truncateToWidth, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
-import { defaultTranscriptIcons, defaultTranscriptNotices, safeTitle, type Settings, type TranscriptIcons, type FrameOptions } from "./config.ts";
-import { framed, hasContent, isImageLine } from "./frames.ts";
+import { Container, foregroundAnsi, getTerminalColorMode, Markdown, parseColor, stripTerminalSequences, Text, truncateToWidth, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
+import { defaultProgressIcons, defaultTranscriptIcons, defaultTranscriptNotices, normalizeRoleKey, roleIcon, safeTitle, type Settings, type TranscriptIcons, type FrameOptions, type ProgressIcons } from "./config.ts";
+import { framed, hasContent, insetFrame, isImageLine } from "./frames.ts";
 const leadingMargin = /^((?:\x1b\[[\d;:]*m|\x1b\]133;[ABC]\x07)*)( {0,2})/;
 const activityGray = { light: parseColor("#595959"), dark: parseColor("#b0b0b0") };
 
 type ToolRow = Pi.ToolExecutionComponent;
-type RunRow = Pi.AssistantMessageComponent | ToolRow | Pi.CustomMessageComponent;
+// Assistant, tool, custom-message and recognized custom-entry rows are all containers in Pi 1.6.0.
+type RunRow = Container;
 
-// Pi 1.6.0 stores these on the native rows; inspect only recognized schemas.
-function communication(row: Component): { peer: string; text: string; sent: boolean } | undefined {
-  const state = row as unknown as { toolName?: string; args?: Record<string, unknown>; message?: {
-    customType?: string; content?: unknown; details?: Record<string, unknown>;
-  } };
-  const message = state.message;
-  if (message?.customType === "subagent_result" || message?.customType === "subagent_ping") {
-    const details = message.details;
-    const text = message.customType === "subagent_ping" ? details?.message : message.content;
-    if (typeof text === "string" && typeof details?.name === "string") {
-      return { peer: `${details.name}${typeof details.agent === "string" && details.agent !== details.name ? ` (${details.agent})` : ""}`, text, sent: false };
-    }
-  }
-  const args = state.args;
-  const name = state.toolName;
-  const field = name === "subagent" ? "task"
-    : name === "subagent_resume" || name === "subagent_send" || name === "caller_ping" ? "message" : undefined;
-  if (field && typeof args?.[field] === "string") {
-    const peer = args.name ?? args.agent ?? (state.toolName === "caller_ping" ? "Parent" : "Subagent");
-    if (typeof peer === "string" || typeof peer === "number") return { peer: String(peer), text: args[field] as string, sent: true };
+interface Communication {
+  peer: string;
+  role?: string;
+  text: string;
+  sent?: boolean;
+  headline?: string;
+  metadata?: string;
+}
+const validReason = (reason: unknown) => reason === undefined || reason === "need_decision"
+  || reason === "interview_request" || reason === "progress_update";
+const readableText = (text: string) => text.replace(/\r\n/g, "\n")
+  .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
+    char => `[U+${char.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}]`);
+
+type CustomMessage = Pi.BeforeAgentStartCustomEvent["message"];
+const customMessage = (row: Pi.CustomMessageComponent) =>
+  (row as unknown as { message: CustomMessage & { details?: Record<string, unknown> } }).message;
+
+function singleCompletion({ customType, content, details }: CustomMessage) {
+  if (customType !== "subagent-notify" || typeof content !== "string") return;
+  const runs = (details as { runs?: unknown } | undefined)?.runs;
+  if (!Array.isArray(runs) || runs.length !== 1) return;
+  const [run]: ({ agent?: unknown; status?: unknown } | null)[] = runs;
+  if (typeof run?.agent === "string" && (run.status === "completed" || run.status === "failed" || run.status === "paused" || run.status === "stopped")) {
+    return { runs, content, agent: run.agent, status: run.status };
   }
 }
 
-interface Exchange {
-  peer: string;
-  text: string;
-  sent: boolean;
+export function trackSubagentWakes(pi: Pi.ExtensionAPI) {
+  const wakes = new WeakSet<object>();
+  // Only fresh starts fire this hook. Pi reuses the saved details in this runtime; restart history has no wake signal.
+  pi.on("before_agent_start", (event, ctx) => {
+    if (ctx.mode !== "tui" || event.messageType !== "custom" || !event.message.display) return;
+    const completion = singleCompletion(event.message);
+    if (!completion) return;
+    const previous = ctx.sessionManager.getBranch().findLast(entry => entry.type === "message"
+      && (entry.message.role === "assistant" || entry.message.role === "user" || entry.message.role === "toolResult"));
+    if (previous?.type === "message" && previous.message.role === "assistant"
+      && answerCandidate(previous.message)) wakes.add(completion.runs);
+  });
+  return (row: Pi.CustomMessageComponent) => {
+    const { customType, details } = customMessage(row);
+    return customType === "subagent-notify" && Array.isArray(details?.runs) && wakes.has(details.runs);
+  };
+}
+
+// Pi 1.6.0 stores these on the native rows; match known payloads, not rendered text.
+function communication(row: Container): Communication | undefined {
+  if (row instanceof Pi.CustomMessageComponent) {
+    const message = customMessage(row);
+    const { customType, content, details } = message;
+    if (customType === "subagent_result" || customType === "subagent_ping") {
+      const text = customType === "subagent_ping" ? details?.message : content;
+      if (typeof text === "string" && typeof details?.name === "string") {
+        const role = typeof details.agent === "string" ? details.agent : undefined;
+        return { peer: details.name, role, text,
+          metadata: customType === "subagent_ping" && typeof details.sessionFile === "string" ? `Session: ${details.sessionFile}` : undefined };
+      }
+    } else if (customType === "subagent_supervisor_request" && typeof content === "string"
+      && details && typeof details === "object" && !Array.isArray(details)
+      && typeof details.agent === "string" && details.agent !== "" && validReason(details.reason)
+      && ["id", "requestId", "replyHint", "requestBody", "runId", "childTarget"].every(key =>
+        details[key] === undefined || typeof details[key] === "string")
+      && (details.expectsReply === undefined || typeof details.expectsReply === "boolean")
+      && (details.childIndex === undefined || Number.isFinite(details.childIndex))) {
+      const action = details.reason === "interview_request" ? "asks for structured answers"
+        : details.reason === "progress_update" ? "sent a progress update" : "needs a decision";
+      return { peer: details.agent, text: content, headline: `${details.agent} ${action}` };
+    } else if (customType === "subagent_control_notice" && typeof content === "string") {
+      const event = details?.event;
+      if (event && typeof event === "object" && !Array.isArray(event)) {
+        const { agent, type } = event as Record<string, unknown>;
+        if (typeof agent === "string" && agent !== "" && (type === "needs_attention" || type === "active_long_running")) {
+          return { peer: agent, text: content, headline: `${agent} ${type.replaceAll("_", " ")}` };
+        }
+      }
+    } else if (customType === "subagent-notify") {
+      const completion = singleCompletion(message);
+      if (completion) return { peer: completion.agent, text: completion.content, headline: `${completion.agent} ${completion.status}` };
+    }
+  } else if (row instanceof Pi.ToolExecutionComponent) {
+    const { toolName: name, args } = row as unknown as { toolName: string; args?: Record<string, unknown> };
+    const field = name === "subagent" && args?.action === undefined && args?.args === undefined ? "task"
+      : name === "subagent_resume" || name === "subagent_send" || name === "caller_ping" ? "message" : undefined;
+    const text = field && args?.[field];
+    if (typeof text === "string") {
+      const peer = args?.name ?? args?.agent ?? (name === "caller_ping" ? "Parent" : "Subagent");
+      const role = typeof args?.agent === "string" ? args.agent : undefined;
+      if (typeof peer === "string" || typeof peer === "number") return { peer: String(peer), role, text, sent: true };
+    }
+  } else {
+    // pi-subagents journals a successful reply (including args:{action:"reply",…}) as a separate
+    // native entry. The tool result itself has no recipient or child target; don't duplicate the card.
+    const { entry } = row as unknown as { entry?: { type?: string; customType?: string; data?: Record<string, unknown> } };
+    if (entry?.type === "custom" && entry.customType === "subagent_supervisor_reply") {
+      const data = entry.data;
+      if (typeof data?.agent === "string" && typeof data.message === "string" && typeof data.requestId === "string"
+        && typeof data.runId === "string" && Number.isFinite(data.childIndex) && Number.isFinite(data.createdAt)
+        && validReason(data.reason) && (data.childTarget === undefined || typeof data.childTarget === "string")) {
+        return { peer: data.agent, text: data.message, headline: `reply sent to ${data.agent}`,
+          metadata: `Request: ${data.requestId}\nRun: ${data.runId}\nChild index: ${data.childIndex}${data.childTarget ? `\nChild target: ${data.childTarget}` : ""}` };
+      }
+    }
+  }
+}
+
+interface Exchange extends Communication {
   status: "" | " [failed]" | " [pending]";
   label?: string;
+  title?: string;
   body?: Markdown;
+  fields?: Text;
 }
 interface CachedRun {
   rows: readonly RunRow[];
@@ -79,8 +162,7 @@ function snapshot(component: Component, lines: readonly string[]): Component {
   return { render: () => lines, invalidate() {}, handleMouse: (event) => component.handleMouse?.(event) };
 }
 
-function answerCandidate(component: Pi.AssistantMessageComponent): boolean {
-  const message = assistantState(component).lastMessage;
+function answerCandidate(message: ReturnType<typeof assistantState>["lastMessage"]): boolean {
   return !!message && !message.content.some((block) => block.type === "toolCall")
     && message.content.some((block) => block.type === "text" && block.text.trim());
 }
@@ -144,6 +226,8 @@ export function mountToolGroups(
   notices: Settings["transcriptNotices"] = defaultTranscriptNotices,
   copyText: (text: string) => Promise<void> = Pi.copyToClipboard,
   onCopyError: () => void = () => console.error("clear-pi: clipboard copy failed"),
+  roles: ProgressIcons["roles"] = defaultProgressIcons.roles,
+  startsWake?: (row: Pi.CustomMessageComponent) => boolean,
 ): () => void {
   const chat = findChat(tui);
   const Tool = Pi.ToolExecutionComponent;
@@ -187,13 +271,14 @@ export function mountToolGroups(
   let noticeCards = new WeakMap<Component, Component>();
   let exchanges = new WeakMap<Component, Exchange>();
   const exchangeFor = (row: Component) => {
-    if (!(row instanceof Tool || row instanceof Custom)) return;
+    if (!(row instanceof Container) || row instanceof Message) return;
     const exchange = communication(row);
     if (!exchange) return;
     const state = row instanceof Tool ? row as unknown as { result?: { isError?: boolean }; isPartial?: boolean } : undefined;
     const status = state ? state.result?.isError ? " [failed]" : !state.result || state.isPartial ? " [pending]" : "" : "";
     const saved = exchanges.get(row);
-    if (saved && saved.peer === exchange.peer && saved.text === exchange.text && saved.sent === exchange.sent && saved.status === status) return saved;
+    if (saved && saved.peer === exchange.peer && saved.role === exchange.role && saved.text === exchange.text
+      && saved.sent === exchange.sent && saved.headline === exchange.headline && saved.metadata === exchange.metadata && saved.status === status) return saved;
     const next: Exchange = { ...exchange, status };
     exchanges.set(row, next);
     return next;
@@ -270,7 +355,8 @@ export function mountToolGroups(
     view.addChild(card);
   };
 
-  const project = (children: readonly Component[], width: number, target: Container, researchHeading = false, runKey?: RunRow) => {
+  const project = (children: readonly Component[], width: number, target: Container, researchHeading = false, runKey?: RunRow,
+    nestedLines?: Set<string>, foreground?: string) => {
     target.clear();
     const sections: (Assistant | Group | { kind: "other"; component: Component })[] = [];
     let assistant: Assistant | undefined;
@@ -285,18 +371,32 @@ export function mountToolGroups(
       if (exchange) {
         const expanded = isExpanded(child);
         if (expanded && child instanceof Tool) expandedTools = true;
-        sections.push({ kind: "other", component: {
-          invalidate() { exchange.body?.invalidate(); },
+        const options = frames?.subagentMessage;
+        if (exchange.label === undefined) {
+          const peer = safeTitle(exchange.peer);
+          const action = exchange.status === " [failed]" ? "failed to send the message to"
+            : exchange.sent ? "I have sent the message to" : "I have received message from";
+          const label = exchange.role && !exchange.sent && exchange.role !== exchange.peer ? `${peer} (${safeTitle(exchange.role)})` : peer;
+          exchange.label = exchange.headline ? safeTitle(exchange.headline) : `${action} ${label}: ${noticePreview(exchange.text)}`;
+          if (options?.enabled) {
+            const icon = roleIcon(roles, normalizeRoleKey(exchange.role ?? exchange.peer), false);
+            const sender = icon ? `${icon} ${peer}` : peer;
+            exchange.title = options.title.includes("{sender}") ? options.title.replaceAll("{sender}", () => sender) : `${options.title} ${sender}`;
+          }
+        }
+        const component: Component = {
+          invalidate() { exchange.body?.invalidate(); exchange.fields?.invalidate(); },
           render(width) {
-            if (exchange.label === undefined) {
-              const action = exchange.status === " [failed]" ? "failed to send the message to" : exchange.sent ? "sent the message to" : "received message from";
-              exchange.label = `I have ${action} ${safeTitle(exchange.peer)}: ${noticePreview(exchange.text)}${exchange.status}`;
-            }
-            if (child instanceof Tool) syncRow(child, expanded);
-            const body = expanded ? (exchange.body ??= new Markdown(exchange.text, 0, 0, Pi.getMarkdownTheme())) : undefined;
-            return [truncateToWidth(`${theme.fg("accent", glyph(expanded))} ${exchange.label}`, width),
-              ...(body ? body.render(Math.max(1, width - 2)).map(line => truncateToWidth(`  ${line}`, width, "")) : []),
-              ...(expanded && child instanceof Tool ? child.render(width) : [])];
+            if (child instanceof Tool) syncRow(child, localExpansion(child));
+            const hint = exchange.headline && !expanded ? ` (${Pi.keyText("app.tools.expand") || "click"} to expand)` : "";
+            const status = width > exchange.status.length + 2 ? exchange.status : "";
+            const header = truncateToWidth(`${theme.fg("accent", glyph(expanded))} ${exchange.label}${hint}`,
+              width - status.length, width === 1 ? "" : "…") + status;
+            if (!expanded) return [header];
+            const body = exchange.body ??= new Markdown(exchange.headline ? readableText(exchange.text) : exchange.text, 0, 0, Pi.getMarkdownTheme());
+            const fields = exchange.metadata ? (exchange.fields ??= new Text(readableText(exchange.metadata), 0, 0)).render(width) : [];
+            return [header, ...(exchange.headline ? [...fields, ""] : []), ...body.render(width),
+              ...(!exchange.headline ? fields : []), ...(child instanceof Tool ? child.render(width) : [])];
           },
           handleMouse(event) {
             if (event.y !== 0 || event.type !== "click" || event.button !== "left") return;
@@ -306,7 +406,18 @@ export function mountToolGroups(
             tui.requestRender();
             return { handled: true };
           },
-        } });
+        };
+        if (options?.enabled && exchange.title !== undefined) {
+          const card = (nestedLines ? insetFrame : framed)(component, { ...options, title: exchange.title }, foreground);
+          sections.push({ kind: "other", component: nestedLines ? {
+            ...card,
+            render(width) {
+              const lines = card.render(width);
+              for (const line of lines) nestedLines.add(line);
+              return lines;
+            },
+          } : card });
+        } else sections.push({ kind: "other", component });
         assistant = undefined;
         group = undefined;
       } else if (child instanceof Message) {
@@ -410,19 +521,26 @@ export function mountToolGroups(
 
     const part = new Container();
     let expandedTools = false;
-    const last = run.at(-1);
-    const answer = terminal && last instanceof Message && answerCandidate(last) ? last : undefined;
-    const work = answer ? run.slice(0, -1) : run;
+    // A trailing notification is not agent work; real tool calls are, even when shown as cards.
+    const answerIndex = terminal ? run.findLastIndex(row => row instanceof Message || row instanceof Tool) : -1;
+    const lastWork = run[answerIndex];
+    const answer = lastWork instanceof Message && answerCandidate(assistantState(lastWork).lastMessage) ? lastWork : undefined;
+    const work = answer ? run.slice(0, answerIndex) : run;
     const activity = new Container();
     const thinking = answer && assistantState(answer).lastMessage?.content.some((block) => block.type === "thinking")
       ? activityInfo(answerLines(answer, "thinking"), icons.activity) : undefined;
     if (work.length || thinking) {
       let visibleRows: number[] = [];
       let height = 0;
+      const foreground = foregroundAnsi(activityGray[theme.appearance === "light" ? "light" : "dark"], getTerminalColorMode());
+      const nestedLines = options.agentActivity.enabled && options.subagentMessage.enabled ? new Set<string>() : undefined;
+      // Nested frames already normalize their body; keep their own border color.
+      const activityForeground = nestedLines ? (line: string) => nestedLines.has(line) ? undefined : foreground : foreground;
       part.addChild(framed({
         invalidate() {},
         render(width) {
-          expandedTools = project(work, width, activity, options.agentActivity.enabled, run[0]);
+          nestedLines?.clear();
+          expandedTools = project(work, width, activity, options.agentActivity.enabled, run[0], nestedLines, foreground);
           if (thinking) activity.addChild(thinking);
           const lines = activity.render(width);
           height = lines.length;
@@ -440,9 +558,16 @@ export function mountToolGroups(
           if (y === undefined) return;
           return activity.handleMouse({ ...event, y, height });
         },
-      }, options.agentActivity, foregroundAnsi(activityGray[theme.appearance === "light" ? "light" : "dark"], getTerminalColorMode())));
+      }, options.agentActivity, activityForeground));
     }
-    if (answer) part.addChild(copyFrame(answer, answerLines(answer, "answer"), options.agentAnswer, () => completedRuns.delete(run[0])));
+    if (answer) {
+      part.addChild(copyFrame(answer, answerLines(answer, "answer"), options.agentAnswer, () => completedRuns.delete(run[0])));
+      if (answerIndex + 1 < run.length) {
+        const tail = new Container();
+        project(run.slice(answerIndex + 1), width, tail, false, run[0]);
+        part.addChild(tail);
+      }
+    }
     if (!completed) {
       for (const child of part.children) view.addChild(child);
       return;
@@ -498,28 +623,39 @@ export function mountToolGroups(
       // A notice or a subagent card stays in transcript order. It does not turn
       // preceding progress into a final answer if more agent work follows it.
       let nextWork = false;
-      // Only a subsequent native prompt seals earlier work. The entire tail stays live.
-      let lastPrompt = -1;
+      // Only a subsequent native prompt or witnessed idle wake seals earlier work.
+      let lastBoundary = -1;
+      const wakes = new Set<number>();
       const terminalHere = new Array<boolean>(chat.children.length);
       for (let i = chat.children.length - 1; i >= 0; i--) {
         const child = chat.children[i];
-        if (child instanceof User) {
+        const wake = child instanceof Custom && startsWake?.(child);
+        if (wake) wakes.add(i);
+        if (child instanceof User || wake) {
           nextWork = false;
-          if (lastPrompt === -1) lastPrompt = i;
+          if (lastBoundary === -1) lastBoundary = i;
         }
         terminalHere[i] = !nextWork;
         if (child instanceof Tool || (child instanceof Message && assistantState(child).lastMessage?.content.length)) nextWork = true;
       }
       for (const [index, child] of chat.children.entries()) {
-        if (child instanceof Message || child instanceof Tool || (child instanceof Custom && exchangeFor(child))) {
+        if (wakes.has(index)) {
+          addRun(run, true, true, width, frames);
+          run = [];
+          const notice = new Container();
+          project([child], width, notice);
+          view.addChild(notice);
+          continue;
+        }
+        if (child instanceof Message || child instanceof Tool || (child instanceof Container && exchangeFor(child))) {
           run.push(child);
           continue;
         }
         // Native spacer before a user prompt/notice must stay outside the frame.
-        addRun(run, terminalHere[index], index <= lastPrompt, width, frames);
+        addRun(run, terminalHere[index], index <= lastBoundary, width, frames);
         run = [];
         if (child instanceof User) {
-          addPrompt(child, index < lastPrompt, width, frames);
+          addPrompt(child, index < lastBoundary, width, frames);
         } else if (notices.skill.enabled && typeof Pi.SkillInvocationMessageComponent === "function" && child instanceof Pi.SkillInvocationMessageComponent) {
           // Pi 1.6.0 retains the parsed invocation here; leave unrecognized rows native.
           const block = (child as unknown as { skillBlock?: Pi.ParsedSkillBlock }).skillBlock;
@@ -529,8 +665,6 @@ export function mountToolGroups(
               details: [["Instructions", block.content]],
             }));
           } else view.addChild(child);
-        } else if (child instanceof Custom) {
-          view.addChild(child);
         } else view.addChild(child);
       }
       addRun(run, true, false, width, frames);

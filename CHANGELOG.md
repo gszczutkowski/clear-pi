@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.3.0]
+
+- Add an Async activity summary for current pi-subagents metadata and public observer RPC, with coordinator trees, flat agent rows, consistent execution counters and recorded runtime metrics.
+- Scroll the bounded activity frame through fullscreen header arrows or the keyboard summary overlay, keeping editor arrows untouched and marking hidden rows.
+- Configure the requested activity-state icons separately from legacy/transcript symbols and distinguish rejected acceptance from completed execution.
+
+- Include subagent attention and long-running control notices in the same nested role cards, preserving their full expanded content.
+- Keep recognized subagent exchanges, including current supervisor requests and replies, in one Agent activity frame. Inner cards show the peer's configured role icon, and replies retain all native details when expanded.
+
+- Allow trusted projects to override `questionnaire` in `.pi/clear-pi.json`, inheriting the extension-wide default when omitted and applying changes after reload.
+
 ## [2.2.0]
 
 - Reuse completed transcript frames and short previews for collapsed subagent exchanges. Render their Markdown only when expanded, and keep active tool results live.

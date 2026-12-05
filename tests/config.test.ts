@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { defaultFooter, loadSettings, parseSettings } from "../config.ts";
+import { defaultFooter, loadProjectSettings, loadSettings, parseSettings } from "../config.ts";
 
 test("status icons use the requested code points in defaults and shipped configuration", () => {
   const defaults = parseSettings({}).progressIcons.status;
@@ -27,6 +27,43 @@ test("coordinator icons use F048D and F048E in defaults and shipped configuratio
   const expected = { normal: String.fromCodePoint(0xF048D), problem: String.fromCodePoint(0xF048E) };
   assert.deepEqual(parseSettings({}).progressIcons.roles.coordinator, expected);
   assert.deepEqual(loadSettings().settings.progressIcons.roles.coordinator, expected);
+});
+
+test("project questionnaire overrides inherit, validate and preserve extension-wide settings", () => {
+  const directory = mkdtempSync(join(process.cwd(), ".test-project-config-"));
+  const file = join(directory, "clear-pi.json");
+  const global = parseSettings({ questionnaire: false, progress: { enabled: false } });
+  try {
+    assert.deepEqual(loadProjectSettings(global, file), { settings: global, warning: undefined });
+    for (const questionnaire of [false, true]) {
+      writeFileSync(file, '\uFEFF' + JSON.stringify({ questionnaire }));
+      const result = loadProjectSettings(global, file);
+      assert.equal(result.warning, undefined);
+      assert.deepEqual(result.settings, { ...global, questionnaire });
+      assert.equal(global.questionnaire, false);
+    }
+    writeFileSync(file, '{"questionnaire":false}');
+    assert.equal(loadProjectSettings(parseSettings({}), file).settings.questionnaire, false);
+    writeFileSync(file, '{}');
+    assert.equal(loadProjectSettings(global, file).settings, global);
+    for (const invalid of ['"false"', 'null', '0', '{}']) {
+      writeFileSync(file, `{"questionnaire":${invalid}}`);
+      const result = loadProjectSettings(global, file);
+      assert.equal(result.settings, global);
+      assert.match(result.warning ?? "", /boolean/);
+    }
+    for (const invalid of ['not JSON', '[]', 'null', 'true']) {
+      writeFileSync(file, invalid);
+      const result = loadProjectSettings(global, file);
+      assert.equal(result.settings, global);
+      assert.match(result.warning ?? "", /cannot load project/);
+    }
+    writeFileSync(file, '{"questionnaire":true,"progress":{"enabled":true}}');
+    const result = loadProjectSettings(global, file);
+    assert.equal(result.settings.questionnaire, true);
+    assert.equal(result.settings.progress.enabled, false);
+    assert.match(result.warning ?? "", /unknown config keys/);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
 test("partial settings validate types, colors and title controls independently", () => {

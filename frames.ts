@@ -22,11 +22,19 @@ export const copyIcon = "\u{f018f}";
 export const copiedIcon = "\uf42e";
 type FrameCopy = { write: (text: string) => void; copied?: boolean; outputPad: 0 | 1 };
 
+type Foreground = string | ((line: string) => string | undefined);
+
 /** The native child still owns Markdown, images and body input. */
-export function framed(child: Component, options: FrameOptions, foreground?: string, copy?: FrameCopy): Component {
+export function framed(child: Component, options: FrameOptions, foreground?: Foreground, copy?: FrameCopy): Component {
   return wrapFrame(child, options, true, foreground, copy);
 }
-function wrapFrame(child: Component, options: FrameOptions, reserveMargin: boolean, foreground?: string, copy?: FrameCopy): Component {
+
+/** The enclosing frame has already reserved the terminal's right margin. */
+export function insetFrame(child: Component, options: FrameOptions, foreground?: string): Component {
+  return wrapFrame(child, options, false, foreground);
+}
+
+function wrapFrame(child: Component, options: FrameOptions, reserveMargin: boolean, foreground?: Foreground, copy?: FrameCopy): Component {
   if (!options.enabled) return child;
   let inset = 0;
   let renderedWidth = 0;
@@ -35,6 +43,7 @@ function wrapFrame(child: Component, options: FrameOptions, reserveMargin: boole
   let copyX = -1;
   const icon = copy?.copied ? copiedIcon : copyIcon;
   const iconWidth = visibleWidth(icon);
+  const contentLine = (line: string) => frameContentLine(line, typeof foreground === "function" ? foreground(line) : foreground);
   return {
     invalidate: () => child.invalidate(),
     render(width) {
@@ -47,7 +56,7 @@ function wrapFrame(child: Component, options: FrameOptions, reserveMargin: boole
       const inner = width - 2 * inset;
       body = child.render(inner);
       bordered = inset > 0 && body.some(hasContent);
-      if (!bordered) return body.map((line) => isImageLine(line) ? line : fits(frameContentLine(line, foreground), width));
+      if (!bordered) return body.map((line) => isImageLine(line) ? line : fits(contentLine(line), width));
       const color = accent(options);
       const pad = inset === 2 ? " " : "";
       const title = safeTitle(options.title);
@@ -55,7 +64,7 @@ function wrapFrame(child: Component, options: FrameOptions, reserveMargin: boole
       if (copy && iconX + iconWidth <= width - 2) copyX = iconX;
       return [top(title, width, color, copyX >= 0 ? ` ${icon}` : ""), ...body.map((raw) => {
         if (isImageLine(raw)) return raw; // Don't prepend text to image transport sequences.
-        let line = frameContentLine(raw, foreground);
+        let line = contentLine(raw);
         let columns = visibleWidth(line);
         if (columns > inner) { line = truncateToWidth(line, inner, ""); columns = visibleWidth(line); }
         return `${color}│${reset}${pad}${line}${reset}${" ".repeat(inner - columns)}${pad}${color}│${reset}`;

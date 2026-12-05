@@ -58,20 +58,34 @@ If publication fails, rerun the failed release job in GitHub Actions. It keeps t
 
 ## Configuration
 
-Edit [`config.json`](./config.json) next to `index.ts`, then run `/reload`. This file is extension-wide, not read from the current working directory. Missing or invalid values fall back to the defaults. Pi shows a warning for malformed files and unknown keys, including typos in nested options.
+Edit [`config.json`](./config.json) next to `index.ts`, then run `/reload`. This file is extension-wide, not read from the current working directory. Only `questionnaire` can also be overridden per project as described below. Missing or invalid values fall back to the defaults. Pi shows a warning for malformed files and unknown keys, including typos in nested options.
+
+### Project questionnaire override
+
+Create `.pi/clear-pi.json` in Pi's current working directory to disable questionnaires for that project:
+
+```json
+{
+  "questionnaire": false
+}
+```
+
+Run `/reload` after changes. Project settings take precedence over the extension-wide `questionnaire` value; `true` explicitly enables it. A missing file or omitted key inherits the extension-wide value (default: `true`). Invalid JSON or a non-boolean value also inherits it and shows a warning. Other project keys are ignored with a warning; all other options remain extension-wide. Only trusted projects are read. Parent directories are not searched. Rebranded Pi distributions use their configured directory name instead of `.pi`.
 
 | `frames` key | Default title | Shipped color | Fallback color |
 | --- | --- | --- | --- |
 | `userPrompt` | `User prompt` | `#4DA3FF` | `#595959` |
 | `agentActivity` | `Agent activity` | `#A78BCA` | `#4DA3FF` |
 | `agentAnswer` | `Agent answer` | `#3FBF78` | `#2F9E5D` |
-| `subagentMessage` (legacy; recognized messages now use `agentActivity`) | — | — | — |
+| `subagentMessage` | `{sender}` (role icon and peer name) | `#D69E2E` | `#D69E2E` |
 
 In fullscreen mode, click the copy icon (U+F018F; requires a Nerd Font) after **User prompt** or **Agent answer** to copy the displayed text without borders, colors, or image transport data. After a successful copy, that frame's icon changes to U+F42E. Pi's horizontal output padding is removed; content indentation and display wrapping are preserved. Regular mode does not route mouse clicks to extensions; use the terminal's native text selection instead.
 
-Each frame supports `enabled` (`true`/`false`), `title`, and `color` (`#RRGGBB`). Disabling a frame keeps the original content visible. The activity frame groups progress updates and tool calls; the answer frame encloses the final assistant text separately. Other Pi notices remain in order and may split activity frames. The prompt uses the terminal's default text and background colors. The activity body uses a single gray on the default background, with different shades for light and dark themes; its border keeps the configured color. The answer keeps Pi's styling. All clear-pi frames reserve two columns on the right for Pi's scrollbar/terminal edge. Native text is measured after tab expansion and removal of cursor/erase controls, so the right border stays aligned; hyperlinks and image transport are preserved.
+Each frame supports `enabled` (`true`/`false`), `title`, and `color` (`#RRGGBB`). Disabling a frame keeps the original content visible. The activity frame groups progress updates and tool calls; the answer frame encloses the final assistant text separately. Other Pi notices remain in order and may split activity frames. The prompt uses the terminal's default text and background colors. The activity body uses a single gray on the default background, with different shades for light and dark themes; its border keeps the configured color. The answer keeps Pi's styling. Top-level frames reserve two columns on the right for Pi's scrollbar/terminal edge. Native text is measured after tab expansion and removal of cursor/erase controls, so the right border stays aligned; hyperlinks and image transport are preserved.
 
-`transcriptNotices.skill` supports `enabled`, `title`, and `color`, defaulting to an orange (`#FF9F43`) `Skill invoked` card. Setting `enabled` to `false` restores its native rendering. Legacy `transcriptNotices.help` and `frames.subagentMessage` settings remain accepted, but recognized subagent messages now use the activity frame instead of separate cards. Unrecognized messages retain their native renderer.
+`transcriptNotices.skill` supports `enabled`, `title`, and `color`, defaulting to an orange (`#FF9F43`) `Skill invoked` card. Setting `enabled` to `false` restores its native rendering. The legacy `transcriptNotices.help` setting remains accepted.
+
+Recognized subagent exchanges appear as inner `subagentMessage` cards without splitting ongoing activity. When clear-pi sees a completion notice wake an idle agent after a final answer, it shows the notice below that answer, outside the activity frame. After `/reload` or a restart, Pi's saved history does not distinguish an idle wake from an in-turn `followUp`, so clear-pi does not guess where to split activity. `{sender}` inserts the peer name and its configured `progress.icons.roles` icon. Disabling `subagentMessage` removes the card border without hiding the exchange. Click a card's arrow line in fullscreen mode to expand it independently, or press Ctrl+O to expand all tool output. Unrecognized messages retain their native renderer.
 
 Each `footer` field (`cwd`, `gitBranch`, `model`, `thinking`, `sent`, `received`, `context`, `codexQuota`, `extensionStatuses`) has `enabled` and `icon`. For example, `"cwd": { "enabled": true, "icon": "📁" }`. Set `"icon": ""` to keep the text without its icon, or `"enabled": false` to hide the field. Older `true`/`false` values still work and use the default icon. The `codexQuota` icon marks the reset countdown; disabling that field also stops quota fetching.
 
@@ -85,7 +99,19 @@ Set `"jobDone": { "enabled": false }` to disable it. `jobDone.soundPath` accepts
 
 Disable/remove the separately loaded `job-done.ts` before reloading to avoid duplicate sounds. The bundled WAV was copied from the original local job-done sound asset.
 
-## Main Agent progress dashboard
+## Async activity
+
+With `pi-subagents` 0.90.0, clear-pi displays an **Async activity** summary from native current-branch metadata and the public in-process RPC v1 observer API. It does not import the separately installed package or launch tools/models. The upstream `status` observer may reconcile its own runtime artifacts. Missing or unsupported APIs fall back to saved evidence; legacy herdr records retain the Main Agent view below.
+
+Without coordinators, each row shows `status agent · assignment · model · thinking · turns · tokens · duration`. Coordinator assignments use role-icon headings and a descendant tree. `features` counts distinct explicit coordinator task identities (otherwise distinct coordinator launches), never labels guessed from prompts. `steps` and `X/Y done` count observed non-coordinator agent stages, excluding workflow wrappers, including rows outside the viewport; only `complete`/`completed` count as done. These are execution counters, not acceptance. A rejected acceptance is separately labelled. Runtime fields are omitted when unavailable; `requested` marks a model for which no runtime model was recorded, or a requested model different from the recorded runtime model. Duration is the saved child-stage duration, not a promise that an agent ran for the time in its label.
+
+Click **󰁝 / 󰁅** in the frame header in fullscreen mode to scroll. `...` inside the frame marks rows above/below. `/clear-progress expand` opens the summary with ↑/↓, Page Up/Down, Home/End and mouse-wheel navigation; normal editor arrow keys remain untouched. Regular mode uses that keyboard overlay, not terminal mouse interception. The compact frame has a bounded height; `maxTasks`/`maxRuns` still bound the selected report scope, with a display-limit notice. Running stages and their parent paths get space before history; counters include all observed stages, even beyond those display limits. Public snapshot omissions and bounded/expired artifacts are explicitly incomplete, not presumed success.
+
+Activity status symbols are configured separately in `progress.icons.activity`: `queued`/`pending` , `running` , `complete`/`completed` , `failed` , `partial` , `paused` , `stopped` , `rejected` . Coordinator/child role symbols continue to use `progress.icons.roles`. This leaves legacy status and transcript icons unchanged.
+
+Live reads follow advertised status-change events; foreground tool updates and native results rebuild the branch projection. Only explicitly referenced run directories and bounded nested identities are read, without enumerating unrelated sessions/temp directories. Off/session shutdown cancels subscriptions and pending requests; late replies cannot update a replacement session. No timers infer process death from old activity timestamps. `/clear-progress full` and HTML export retain their detailed-report format, including recorded acceptance where available.
+
+## Legacy Main Agent progress dashboard
 
 The **Main Agent** panel displays saved work observed by `pi-herdr-subagents`. The same bounded run graph selects the mode in each view:
 

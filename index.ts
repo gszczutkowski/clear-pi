@@ -1,9 +1,10 @@
-import { copyToClipboard, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { join } from "node:path";
+import { CONFIG_DIR_NAME, copyToClipboard, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { mountQuestionnaire } from "./questionnaire.ts";
 import { mountPromptNavigation } from "./prompt-navigation.ts";
-import { loadSettings, parseSettings } from "./config.ts";
+import { loadProjectSettings, loadSettings, parseSettings } from "./config.ts";
 import { quotaText, renderFooter } from "./footer.ts";
-import { mountToolGroups } from "./tool-groups.ts";
+import { mountToolGroups, trackSubagentWakes } from "./tool-groups.ts";
 import { mountExtensionLabels } from "./extension-labels.ts";
 import { kiroUsageProvider, UsageClient, type UsageProvider } from "./usage.ts";
 import { createProgressDashboard } from "./progress.ts";
@@ -17,6 +18,7 @@ export default function clearPi(pi: ExtensionAPI) {
   let requestRender: (() => void) | undefined;
   let disposeFooter: (() => void) | undefined;
   let settings = parseSettings(undefined);
+  const startsWake = trackSubagentWakes(pi);
 
   const render = () => requestRender?.();
   const progress = createProgressDashboard(pi);
@@ -95,9 +97,13 @@ export default function clearPi(pi: ExtensionAPI) {
     if (ctx.mode !== "tui") return;
     mountPromptNavigation(ctx);
     const config = loadSettings();
-    settings = config.settings;
+    const project = ctx.isProjectTrusted()
+      ? loadProjectSettings(config.settings, join(ctx.cwd, CONFIG_DIR_NAME, "clear-pi.json"))
+      : { settings: config.settings };
+    settings = project.settings;
     mountQuestionnaire(pi, settings.questionnaire);
     if (config.warning) ctx.ui.notify(config.warning, "warning");
+    if (project.warning) ctx.ui.notify(project.warning, "warning");
     context = ctx;
     ctx.ui.setFooter((tui, theme, footerData) => {
       disposeFooter?.();
@@ -109,7 +115,7 @@ export default function clearPi(pi: ExtensionAPI) {
       const unmountExtensionLabels = mountExtensionLabels(tui);
       const unmountToolGroups = mountToolGroups(tui, theme, () => ctx.ui.getToolsExpanded(), settings.frames, settings.transcriptIcons,
         (name) => skills.get(name) ?? "", settings.transcriptNotices, copyToClipboard,
-        () => ctx.ui.notify("clear-pi: clipboard copy failed", "error"));
+        () => ctx.ui.notify("clear-pi: clipboard copy failed", "error"), settings.progressIcons.roles, startsWake);
       const dispose = () => {
         if (disposed) return;
         disposed = true;
