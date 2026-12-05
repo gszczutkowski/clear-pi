@@ -37,7 +37,7 @@
       },
       "activity": {
         "queued": "", "running": "", "complete": "", "failed": "", "partial": "",
-        "paused": "", "stopped": "", "rejected": "", "unknown": "?"
+        "paused": "", "stopped": "", "rejected": "", "changes_required": "󰝶", "unknown": "?"
       },
       "roles": {
         "worker": { "normal": "󰢻", "problem": "󱏏" },

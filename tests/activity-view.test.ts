@@ -3,6 +3,7 @@ import test from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { activityComponent, activityRows, activityState, renderActivity } from "../activity-view.ts";
 import { defaultActivityIcons, parseSettings } from "../config.ts";
+import { frameWidth } from "../frame-layout.ts";
 import { renderProgress, type ProgressRun, type ProgressView } from "../progress-view.ts";
 import { renderProgressHtml } from "../progress-export.ts";
 
@@ -11,7 +12,7 @@ const run = (id: string, role = "worker", status = "complete", children: Progres
 const view = (...unassigned: ProgressRun[]): ProgressView => ({ title: null, tasks: [], unassigned, activity: true });
 
 test("activity defaults match every requested codepoint without changing legacy status icons", () => {
-  const expected = { queued: 0xf10c, running: 0xf01d, complete: 0xf05d, failed: 0xf05c, partial: 0xf042, paused: 0xf28c, stopped: 0xf28e, rejected: 0xf05e };
+  const expected = { queued: 0xf10c, running: 0xf01d, complete: 0xf05d, failed: 0xf05c, partial: 0xf042, paused: 0xf28c, stopped: 0xf28e, rejected: 0xf05e, changes_required: 0xf0776 };
   const shipped = parseSettings(JSON.parse(requireFile())).progressIcons;
   for (const [key, point] of Object.entries(expected)) {
     assert.equal(defaultActivityIcons[key as keyof typeof defaultActivityIcons].codePointAt(0), point);
@@ -19,9 +20,11 @@ test("activity defaults match every requested codepoint without changing legacy 
   }
   assert.equal(activityState("pending"), "queued"); assert.equal(activityState("completed"), "complete");
   assert.equal(activityState("invented"), "unknown");
-  const custom = parseSettings({ progress: { icons: { activity: { running: "R", failed: "\x1b[31mX" } } } });
+  const custom = parseSettings({ progress: { icons: { activity: { running: "R", failed: "\x1b[31mX", changes_required: "Δ" } } } });
   assert.equal(custom.progressIcons.activity.running, "R"); assert.equal(custom.progressIcons.activity.failed, "");
   assert.equal(custom.progressIcons.status.failed, "");
+  const review = { ...run("Review", "reviewer"), workOutcome: { status: "changes_required" as const } };
+  assert.match(activityRows(view(run("Feature", "coordinator", "complete", [review])), custom.progressIcons).rows[1], /^Δ └─ 󰛐 Review · wymagane zmiany/);
 });
 import { readFileSync } from "node:fs";
 const requireFile = () => readFileSync(new URL("../config.json", import.meta.url), "utf8");
@@ -58,10 +61,10 @@ test("coordinated trees keep hierarchy, task identity and all hidden counts", ()
   assert.doesNotMatch(report.rows.join("\n"), /worker|reviewer|fix/);
   const history = { ...coord, children: coord.children.map(child => child.id === "tester" ? { ...child, status: "completed" } : child) };
   const limited = activityRows(view(history, retry), undefined, 12, 1);
-  assert.match(limited.rows.join("\n"), / └─ 󰢻 worker/);
+  assert.match(limited.rows.join("\n"), /\? └─ 󰢻 worker · wynik nieodnotowany/);
   assert.doesNotMatch(limited.rows.join("\n"), /tester|reviewer|fix/);
   const all = activityRows(view(coord, retry));
-  assert.match(all.rows.join("\n"), / ├─ 󰢻 worker/);
+  assert.match(all.rows.join("\n"), /\? ├─ 󰢻 worker · wynik nieodnotowany/);
   assert.match(all.rows.join("\n"), / └─ 󰛐 reviewer/);
   assert.match(all.rows.join("\n"), / 󰒍 Feature retry/);
   const nested = activityRows(view(run("outer", "coordinator", "running", [run("inner", "coordinator", "running", [run("nested-worker")])])));
@@ -89,16 +92,24 @@ test("requested model mismatch is explicit and queued initialization zeros stay 
 });
 
 test("flattened workflow children use visible sibling connectors and preserve provider collisions", () => {
-  const wrapped = { ...run("wrapper"), kind: "workflow" as const, children: [run("A")] };
+  const a = { ...run("A"), workOutcome: { status: "partial" as const } };
+  const wrapped = { ...run("wrapper"), kind: "workflow" as const, children: [a] };
   const data = view(run("Feature", "coordinator", "running", [wrapped, run("B")]));
   const rows = activityRows(data).rows;
-  assert.match(rows[1], /├─ 󰢻 A/); assert.match(rows[2], /└─ 󰢻 B/);
+  assert.match(rows[1], /^ ├─ 󰢻 A · wynik częściowy/); assert.match(rows[2], /^\? └─ 󰢻 B/);
   const r = run("model-change"); r.model = "provider-a/model"; r.requestedModel = "provider-b/model:high";
   assert.match(activityRows(view(r)).rows[0], /provider-a\/model · requested provider-b\/model/);
 });
 
 test("coordinated narrow and tiny-height frames retain clickable arrows and a hidden-row marker", () => {
-  const data = view(run("Feature", "coordinator", "running", Array.from({ length: 20 }, (_, i) => run(`child-${i}`))));
+  const children = Array.from({ length: 20 }, (_, i) => ({ ...run(`child-${i}`), workOutcome: {
+    status: "changes_required" as const, explanation: "Fix\nthis\x1b]0;title\x07\x1b[2J\u202e\u2028 now: " + "界".repeat(150),
+  } }));
+  const data = view(run("Feature", "coordinator", "running", children));
+  const fullRow = activityRows(data).rows[1];
+  assert.doesNotMatch(fullRow, /[\x00-\x1f\u2028\u202e]|title/);
+  assert.match(fullRow, /^󰝶 ├─ 󰢻 child-0 · Fix this now: 界+… · test-model · high · 2 turns · 5.9k token · 1m0s$/);
+  assert.ok(visibleWidth(fullRow.split(" · ")[1]) <= 96);
   for (const width of [32, 60, 80]) for (const height of [3, 4, 5, 10]) {
     const component = activityComponent(() => data, () => ({ height }), () => {});
     const first = component.render(width);
@@ -108,6 +119,10 @@ test("coordinated narrow and tiny-height frames retain clickable arrows and a hi
     assert.deepEqual(component.handleMouse?.({ type: "click", button: "left", x, y: 0 } as any), { handled: true });
     const second = component.render(width);
     assert.notDeepEqual(first, second);
+    assert.ok(second.every(l => visibleWidth(l) === frameWidth(width)));
+    const up = visibleWidth(second[0].split("󰁝")[0]);
+    assert.deepEqual(component.handleMouse?.({ type: "click", button: "left", x: up, y: 0 } as any), { handled: true });
+    assert.deepEqual(component.render(width), first);
   }
 });
 

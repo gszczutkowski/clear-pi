@@ -20,7 +20,8 @@ test("Pi 1.6 fullscreen dispatches actual widget header clicks; overlay owns arr
     start(fn) { input = fn; }, stop() {}, async drainInput() {}, write() {}, moveBy() {}, hideCursor() {}, showCursor() {},
     clearLine() {}, clearFromCursor() {}, clearScreen() {}, setTitle() {}, setProgress() {}, setProgramStatus() {},
   };
-  const runs = Array.from({ length: 20 }, (_, i) => ({ id: `agent-${i}`, name: `Assignment ${i}`, role: "worker", task: "Task", status: i < 10 ? "complete" : "pending", children: [], model: "test-model", thinking: "high", turns: 2, tokens: 5900, durationMs: 60165 }));
+  const runs = Array.from({ length: 20 }, (_, i) => ({ id: `agent-${i}`, name: `Assignment ${i}`, role: "worker", task: "Task", status: i < 10 ? "complete" : "pending", children: [], model: "test-model", thinking: "high", turns: 2, tokens: 5900, durationMs: 60165,
+    workOutcome: { status: "changes_required" as const, explanation: "Adjust the diagnostic" } }));
   let view: ProgressView = { title: null, tasks: [], unassigned: runs, activity: true };
   const model = { provider: "fixture", id: "fixture", name: "Fixture", api: "fixture-api", baseUrl: "http://unused.invalid", reasoning: false, input: ["text" as const], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 8192, maxTokens: 1024 };
   let editorText = () => "";
@@ -67,7 +68,11 @@ test("Pi 1.6 fullscreen dispatches actual widget header clicks; overlay owns arr
     columns = 140; rows = 40;
     await runtime.session.prompt("/fixture-activity coordinated");
     assert.match(text(), /features 1 · steps 20 · 10\/20 done/);
-    assert.match(text(), /󰒍 Feature auth/); assert.match(text(), /├─ 󰢻 Assignment 0/);
+    assert.match(text(), /󰒍 Feature auth/);
+    assert.match(text(), /󰝶 ├─ 󰢻 Assignment 0 · Adjust the diagnostic · test-model · high · 2 turns · 5.9k token · 1m0s/);
+    columns = 48; rows = 20;
+    assert.match(text(), /󰁝 󰁅/);
+    assert.ok(screen().every(l => visibleWidth(l) <= columns));
     assert.equal(internal.switchTuiMode("regular"), true);
     await runtime.session.prompt("/clear-progress off");
     assert.equal(internal.switchTuiMode("fullscreen"), true);

@@ -1,7 +1,7 @@
 import { stripTerminalSequences, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { defaultProgressIcons, normalizeRoleKey, roleIcon, type ProgressIcons, type StatusIcon } from "./config.ts";
 import { frameWidth } from "./frame-layout.ts";
-import { reportedOutcome } from "./progress-outcome.ts";
+import { reportedOutcome, type WorkOutcome } from "./progress-outcome.ts";
 import { activityState } from "./activity-view.ts";
 
 export interface ProgressView { title: string | null; tasks: ProgressTask[]; unassigned: ProgressRun[]; notice?: string; incomplete?: boolean; activity?: boolean }
@@ -11,7 +11,7 @@ export interface ProgressRun {
   model?: string; thinking?: string; summary?: string; result?: string; historyExcerpt?: boolean;
   resultStatus?: string; children: ProgressRun[]; notice?: string;
   kind?: "workflow"; taskId?: string; turns?: number; tokens?: number; durationMs?: number;
-  requestedModel?: string; acceptance?: string;
+  requestedModel?: string; acceptance?: string; workOutcome?: WorkOutcome;
 }
 
 const MAX_DEPTH = 24;
