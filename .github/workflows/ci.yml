@@ -29,8 +29,7 @@ jobs:
           npm run check:version -- --base origin/main
       - run: npm run typecheck
       - run: npm test
-      - run: npm run check:package
-      - run: npm pack --pack-destination "$RUNNER_TEMP"
+      - run: npm run check:package -- --emit "$RUNNER_TEMP"
       - uses: actions/upload-artifact@v4
         with:
           name: clear-pi-package

@@ -33,9 +33,10 @@ export type ProgressOptions = typeof defaultProgress;
 export const defaultTranscriptIcons = { activity: "\uF449", expanded: "▾", collapsed: "▸" };
 export type TranscriptIcons = typeof defaultTranscriptIcons;
 export const defaultStatusIcons = {
-  pending: "󰋼", in_progress: "󰋼", in_review: "󰋼", accepted: "󰄬", failed: "󰅖",
-  blocked: "󰂭", skipped: "󰋼", cancelled: "󰋼", completed: "󰄬", help_requested: "󰂭",
-  saved: "󰋼", assigned: "󰋼", unknown: "󰋼", complete: "󰄬", partial: "󰀪", changes_required: "󰀦",
+  pending: "󰋼", in_progress: "󰝦", in_review: "󰝦", accepted: "󰗡", failed: "",
+  blocked: "󰍷", skipped: "󰋼", cancelled: "󰋼", completed: "󰗡", help_requested: "󰘥",
+  saved: "󰋼", assigned: "󰝦", unknown: "󰋼", complete: "󰗡", partial: "󰪡", changes_required: "",
+  infrastructure_error: "󰗖",
 };
 export type StatusIcon = keyof typeof defaultStatusIcons;
 export interface RoleIcons { normal: string; problem: string }
@@ -43,7 +44,7 @@ const defaultRoleIcons = {
   worker: { normal: "󰢻", problem: "󱏏" }, tester: { normal: "󰂕", problem: "󱏵" },
   reviewer: { normal: "󰛐", problem: "󰛑" }, documenter: { normal: "󰨸", problem: "󱘡" },
   scout: { normal: "󰆌", problem: "󰮁" }, architect: { normal: "󰺾", problem: "󱕛" },
-  coordinator: { normal: "󱙺", problem: "󱙻" }, other: { normal: "󱙺", problem: "󱙻" },
+  coordinator: { normal: "\u{F048D}", problem: "\u{F048E}" }, other: { normal: "󱙺", problem: "󱙻" },
 } satisfies Record<string, RoleIcons>;
 export interface ProgressIcons {
   main: string; agents: string; info: string; runtime: string; checked: string; unchecked: string;
@@ -56,7 +57,11 @@ export const defaultProgressIcons = {
   model: defaultFooter.model.icon, thinking: defaultFooter.thinking.icon,
   status: defaultStatusIcons, roles: defaultRoleIcons,
 } satisfies ProgressIcons;
+export const defaultJobDone = { enabled: true, soundPath: "sounds/task-done.wav" };
+export type JobDoneOptions = typeof defaultJobDone;
 export interface Settings {
+  questionnaire: boolean;
+  jobDone: JobDoneOptions;
   frames: typeof frames; footer: FooterOptions; progress: ProgressOptions;
   progressIcons: ProgressIcons; transcriptIcons: TranscriptIcons; transcriptNotices: TranscriptNotices;
 }
@@ -142,7 +147,13 @@ export function parseSettings(value: unknown): Settings {
     expanded: icon(transcript.expanded, defaultTranscriptIcons.expanded, 1, false),
     collapsed: icon(transcript.collapsed, defaultTranscriptIcons.collapsed, 1, false),
   };
-  return { frames: result, footer, progress, transcriptIcons, progressIcons: parseProgressIcons(progressInput.icons, footer),
+  const jobDoneInput = record(input.jobDone);
+  const jobDone = {
+    enabled: typeof jobDoneInput.enabled === "boolean" ? jobDoneInput.enabled : defaultJobDone.enabled,
+    soundPath: typeof jobDoneInput.soundPath === "string" && jobDoneInput.soundPath.trim()
+      && !/[\x00-\x1f]/.test(jobDoneInput.soundPath) ? jobDoneInput.soundPath : defaultJobDone.soundPath,
+  };
+  return { questionnaire: typeof input.questionnaire === "boolean" ? input.questionnaire : true, jobDone, frames: result, footer, progress, transcriptIcons, progressIcons: parseProgressIcons(progressInput.icons, footer),
     transcriptNotices: parseFrames(record(input.transcriptNotices), defaultTranscriptNotices) };
 }
 
@@ -161,7 +172,8 @@ function unknownSettings(input: Record<string, unknown>): string | undefined {
     check(value, keys, prefix);
     for (const key of keys) check(record(value)[key], ["enabled", "title", "color"], `${prefix}${key}.`);
   };
-  check(input, ["frames", "footer", "progress", "transcriptIcons", "transcriptNotices"]);
+  check(input, ["frames", "footer", "progress", "transcriptIcons", "transcriptNotices", "jobDone", "questionnaire"]);
+  check(input.jobDone, ["enabled", "soundPath"], "jobDone.");
   framesAt(input.frames, frames, "frames.");
   framesAt(input.transcriptNotices, defaultTranscriptNotices, "transcriptNotices.");
   check(input.transcriptIcons, Object.keys(defaultTranscriptIcons), "transcriptIcons.");

@@ -1,5 +1,5 @@
 import { performance } from "node:perf_hooks";
-import { AssistantMessageComponent, initTheme, ToolExecutionComponent, UserMessageComponent } from "@earendil-works/pi-coding-agent";
+import { AssistantMessageComponent, CustomMessageComponent, initTheme, ToolExecutionComponent, UserMessageComponent } from "@earendil-works/pi-coding-agent";
 import { Container, Spacer, stripTerminalSequences, type TUI } from "@earendil-works/pi-tui";
 import { parseSettings } from "../config.ts";
 import { mountToolGroups } from "../tool-groups.ts";
@@ -85,4 +85,30 @@ for (const turns of [20, 200, 500]) {
   }
   unmount();
   console.log(`${turns}\t${native}\t\t${framed}\t\t[${warmWidths}]\t\t${median(afterClick)}\t\t\t${assistantRenders}`);
+}
+
+// The plain-tool fixture above does not exercise report-heavy historical turns.
+{
+  const ui = Object.assign(new Container(), { requestRender() {} }) as unknown as TUI;
+  const document = new Container();
+  const chat = new Container();
+  ui.addChild(document);
+  for (const child of [new Container(), new Container(), chat]) document.addChild(child);
+  let activityRenders = 0;
+  for (let turn = 1; turn <= 200; turn++) {
+    chat.addChild(new UserMessageComponent("Check the project"));
+    const activity = assistant("Checking the project");
+    const render = activity.render;
+    activity.render = columns => { activityRenders++; return render.call(activity, columns); };
+    chat.addChild(activity);
+    chat.addChild(new CustomMessageComponent({ role: "custom", customType: "subagent_result", display: true,
+      timestamp: 0, content: "Summary\n" + "A synthetic test result with routine findings.\n".repeat(220), details: { name: "Worker" } }));
+    chat.addChild(assistant("Done"));
+  }
+  const unmount = mountToolGroups(ui, theme, () => false, frames);
+  const framed = measure(chat);
+  activityRenders = 0;
+  chat.render(width);
+  console.log(`200 turns with one collapsed report each: ${framed} ms, ${activityRenders} activity renders per frame`);
+  unmount();
 }

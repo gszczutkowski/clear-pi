@@ -12,22 +12,29 @@ export const hasContent = (line: string) => isImageLine(line) || stripTerminalSe
 const fits = (line: string, width: number) => visibleWidth(line) <= width ? line : truncateToWidth(line, width, "");
 const accent = (options: FrameOptions) => foregroundAnsi(parseColor(options.color), getTerminalColorMode());
 
-function top(title: string, width: number, color: string): string {
-  const label = fits(`─ ${safeTitle(title)} `, width - 2);
+function top(title: string, width: number, color: string, suffix = ""): string {
+  const label = fits(`─ ${title}${suffix} `, width - 2);
   return `${color}╭${label}${"─".repeat(width - 2 - visibleWidth(label))}╮${reset}`;
 }
 const bottom = (width: number, color: string) => `${color}╰${"─".repeat(width - 2)}╯${reset}`;
 
-/** A display-only wrapper. The native child still owns Markdown, images and input. */
-export function framed(child: Component, options: FrameOptions, foreground?: string): Component {
-  return wrapFrame(child, options, true, foreground);
+export const copyIcon = "\u{f018f}";
+export const copiedIcon = "\uf42e";
+type FrameCopy = { write: (text: string) => void; copied?: boolean; outputPad: 0 | 1 };
+
+/** The native child still owns Markdown, images and body input. */
+export function framed(child: Component, options: FrameOptions, foreground?: string, copy?: FrameCopy): Component {
+  return wrapFrame(child, options, true, foreground, copy);
 }
-function wrapFrame(child: Component, options: FrameOptions, reserveMargin: boolean, foreground?: string): Component {
+function wrapFrame(child: Component, options: FrameOptions, reserveMargin: boolean, foreground?: string, copy?: FrameCopy): Component {
   if (!options.enabled) return child;
   let inset = 0;
   let renderedWidth = 0;
   let body: readonly string[] = [];
   let bordered = false;
+  let copyX = -1;
+  const icon = copy?.copied ? copiedIcon : copyIcon;
+  const iconWidth = visibleWidth(icon);
   return {
     invalidate: () => child.invalidate(),
     render(width) {
@@ -35,6 +42,7 @@ function wrapFrame(child: Component, options: FrameOptions, reserveMargin: boole
       renderedWidth = width;
       inset = width >= 6 ? 2 : width >= 3 ? 1 : 0;
       bordered = false;
+      copyX = -1;
       if (width < 1) return [];
       const inner = width - 2 * inset;
       body = child.render(inner);
@@ -42,7 +50,10 @@ function wrapFrame(child: Component, options: FrameOptions, reserveMargin: boole
       if (!bordered) return body.map((line) => isImageLine(line) ? line : fits(frameContentLine(line, foreground), width));
       const color = accent(options);
       const pad = inset === 2 ? " " : "";
-      return [top(options.title, width, color), ...body.map((raw) => {
+      const title = safeTitle(options.title);
+      const iconX = visibleWidth(`╭─ ${title} `);
+      if (copy && iconX + iconWidth <= width - 2) copyX = iconX;
+      return [top(title, width, color, copyX >= 0 ? ` ${icon}` : ""), ...body.map((raw) => {
         if (isImageLine(raw)) return raw; // Don't prepend text to image transport sequences.
         let line = frameContentLine(raw, foreground);
         let columns = visibleWidth(line);
@@ -51,6 +62,15 @@ function wrapFrame(child: Component, options: FrameOptions, reserveMargin: boole
       }), bottom(width, color)];
     },
     handleMouse(event) {
+      if (copy && bordered && copyX >= 0 && event.y === 0 && event.x >= copyX && event.x < copyX + iconWidth
+        && event.type === "click" && event.button === "left") {
+        const text = body.filter(line => !isImageLine(line)).map(line => {
+          const plain = stripTerminalSequences(frameContentLine(line));
+          return (copy.outputPad && plain.startsWith(" ") ? plain.slice(1) : plain).trimEnd();
+        }).join("\n").replace(/^\n+|\n+$/g, "");
+        copy.write(text);
+        return { handled: true };
+      }
       if (!bordered) return child.handleMouse?.(event);
       const y = event.y - 1;
       const x = event.x - inset;
@@ -95,7 +115,7 @@ export function subagentFrame(child: Component, options: FrameOptions, sender: s
       }
       const color = accent(options);
       const restyled = lines.slice();
-      restyled[first] = top(title, width, color);
+      restyled[first] = top(safeTitle(title), width, color);
       restyled[last] = bottom(width, color);
       for (let i = first + 1; i < last; i++) {
         if (isImageLine(lines[i])) continue;

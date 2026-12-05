@@ -6,6 +6,37 @@ import { framed, subagentFrame } from "../frames.ts";
 import { renderProgress } from "../progress-view.ts";
 
 const options = { enabled: true, title: "User prompt", color: "#595959" };
+test("copy header copies only plain body text and respects clipping and mouse buttons", () => {
+  const copied: string[] = [];
+  const frame = framed({ invalidate() {}, render: () => ["", "\x1b[31m hello\x1b[0m  ", " world", "   indented", "no margin", ""] },
+    options, undefined, { write: text => copied.push(text), outputPad: 1 });
+  const lines = frame.render(80);
+  assert.match(strip(lines[0]), /User prompt \u{f018f}/u);
+  const x = visibleWidth("╭─ User prompt ");
+  const click = { type: "click", button: "left", x, y: 0, width: 80, height: lines.length } as any;
+  assert.equal(frame.handleMouse!(click)?.handled, true);
+  assert.deepEqual(copied, ["hello\nworld\n  indented\nno margin"]);
+  assert.match(strip(frame.render(80)[0]), /User prompt \u{f018f}/u);
+  frame.handleMouse!({ ...click, button: "right" });
+  frame.handleMouse!({ ...click, x: x - 1 });
+  frame.render(10);
+  frame.handleMouse!(click);
+  assert.equal(copied.length, 1);
+  assert.doesNotMatch(frame.render(10)[0], /\u{f018f}/u);
+});
+
+test("maximum-length title keeps the visible copy icon aligned with its hit target", () => {
+  const title = "x".repeat(240);
+  let copied = false;
+  const frame = framed({ invalidate() {}, render: () => ["body"] }, { ...options, title }, undefined,
+    { write: () => { copied = true; }, outputPad: 0 });
+  const header = strip(frame.render(320)[0]);
+  const prefix = `╭─ ${title} `;
+  assert.ok(header.startsWith(prefix + "\u{f018f}"));
+  frame.handleMouse!({ type: "click", button: "left", x: visibleWidth(prefix), y: 0, width: 320, height: 3 } as any);
+  assert.ok(copied);
+});
+
 const amber = "\x1b[38;2;214;158;46m", reset = "\x1b[0m";
 
 test("native frames reserve scrollbar columns and keep every right border after hostile/wide content", () => {

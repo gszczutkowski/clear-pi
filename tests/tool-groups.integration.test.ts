@@ -12,6 +12,7 @@ import {
 import { Container, stripTerminalSequences, Text, visibleWidth, type Terminal } from "@earendil-works/pi-tui";
 import { defaultProgress, parseSettings } from "../config.ts";
 import { createProgressDashboard } from "../progress.ts";
+import { choiceIcons, mountQuestionnaire } from "../questionnaire.ts";
 import { mountToolGroups } from "../tool-groups.ts";
 
 const piEntry = import.meta.resolve("@earendil-works/pi-coding-agent");
@@ -24,7 +25,7 @@ const providerImport = registerHooks({
 const { createAssistantMessageEventStream } = await import("@earendil-works/pi-ai");
 providerImport.deregister();
 
-test("installed Pi 1.6.0: streaming, fullscreen mouse, tree rebuild, regular mode and native fallback", { timeout: 15_000 }, async (t) => {
+test("installed Pi 1.6.0: transcript, progress and questionnaire in the real TUI", { timeout: 15_000 }, async (t) => {
   const piVersion = JSON.parse(readFileSync(new URL("../package.json", piEntry), "utf8")).version;
   assert.equal(piVersion, "1.6.0");
   const cwd = mkdtempSync(join(tmpdir(), "clear-pi-transcript-"));
@@ -56,12 +57,14 @@ test("installed Pi 1.6.0: streaming, fullscreen mouse, tree rebuild, regular mod
   let requests = 0;
   const streamSimple: NonNullable<ProviderConfig["streamSimple"]> = () => {
     const stream = createAssistantMessageEventStream();
-    const first = ++requests === 1;
+    const request = ++requests;
+    const first = request === 1;
+    const questionnaire = request === 4;
     void (async () => {
       const response = message("");
       stream.push({ type: "start", partial: response });
       stream.push({ type: "text_start", contentIndex: 0, partial: response });
-      const text = first ? "Streaming progress" : requests === 2 ? "Final answer from main branch" : "Later answer";
+      const text = first ? "Streaming progress" : request === 2 ? "Final answer from main branch" : "Later answer";
       response.content[0] = { type: "text", text };
       stream.push({ type: "text_delta", contentIndex: 0, delta: text, partial: response });
       if (first) {
@@ -70,14 +73,19 @@ test("installed Pi 1.6.0: streaming, fullscreen mouse, tree rebuild, regular mod
         stream.push({ type: "text_delta", contentIndex: 0, delta: ": reading fixture", partial: response });
       }
       stream.push({ type: "text_end", contentIndex: 0, content: first ? `${text}: reading fixture` : text, partial: response });
-      if (first) {
-        const toolCall = { type: "toolCall" as const, id: "read-fixture", name: "read", arguments: { path: "fixture.txt" } };
+      if (first || questionnaire) {
+        const toolCall = first
+          ? { type: "toolCall" as const, id: "read-fixture", name: "read", arguments: { path: "fixture.txt" } }
+          : { type: "toolCall" as const, id: "choice-fixture", name: "clear_pi_questionnaire", arguments: {
+              question: "Which fixture option?", multiple: false,
+              options: Array.from({ length: 40 }, (_, i) => `Fixture option ${i + 1}`),
+            } };
         response.stopReason = "toolUse";
         response.content.push(toolCall);
         stream.push({ type: "toolcall_start", contentIndex: 1, partial: response });
         stream.push({ type: "toolcall_end", contentIndex: 1, toolCall, partial: response });
       }
-      stream.push({ type: "done", reason: first ? "toolUse" : "stop", message: response });
+      stream.push({ type: "done", reason: response.stopReason === "toolUse" ? "toolUse" : "stop", message: response });
       stream.end();
     })();
     return stream;
@@ -101,6 +109,7 @@ test("installed Pi 1.6.0: streaming, fullscreen mouse, tree rebuild, regular mod
       } });
       pi.on("session_shutdown", () => dashboard.stop());
       pi.on("session_start", (_event, ctx) => {
+        mountQuestionnaire(pi, true);
         ctx.ui.setFooter((tui, theme) => {
           renderProgress = () => tui.requestRender();
           const document = tui.children[0] as Container;
@@ -153,7 +162,7 @@ test("installed Pi 1.6.0: streaming, fullscreen mouse, tree rebuild, regular mod
   const runtime = await createAgentSessionRuntime(async ({ sessionManager, sessionStartEvent }) => {
     const services = await createAgentSessionServices({ cwd, agentDir, settingsManager, resourceLoaderOptions });
     assert.deepEqual(services.diagnostics, []);
-    const result = await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent, model, tools: ["read"] });
+    const result = await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent, model, tools: ["read", "clear_pi_questionnaire"] });
     return { ...result, services, diagnostics: services.diagnostics };
   }, { cwd, agentDir, sessionManager: manager });
   const mode = new InteractiveMode(runtime, { terminal, tuiMode: "fullscreen" });
@@ -258,6 +267,42 @@ test("installed Pi 1.6.0: streaming, fullscreen mouse, tree rebuild, regular mod
     assert.match(text(), /clear-progress expand/);
     assert.match(text(), /Fixture footer/);
     assert.equal(requests, 3);
+
+    // A tall inline form used to be clipped by the progress widget and footer,
+    // while its internal viewport still considered Submit visible.
+    const choice = runtime.session.prompt("Choose a fixture option");
+    try {
+      for (let retry = 0; retry < 100 && !text().includes("Which fixture option?"); retry++) await delay(10);
+      assert.match(text(), /Which fixture option\?/);
+      input(" "); // Select the first option without committing.
+      assert.ok(text().includes(`${choiceIcons.selectedRadio} Fixture option 1`));
+      input("\x1b[Z"); // Shift+Tab wraps focus to Submit.
+      assert.match(text(), /›Submit/);
+
+      rows = 14;
+      input("\x1b[5~"); // PageUp scrolls the focused button out of view.
+      assert.doesNotMatch(text(), /›Submit/);
+      input("\r"); // Reveal Submit, but do not commit while it is hidden.
+      const choiceLines = screen();
+      const submitY = choiceLines.findIndex(line => line.includes("›Submit"));
+      assert.ok(submitY >= 0, "focused Submit must appear after resize and reveal");
+      assert.equal(requests, 4);
+      const submitX = visibleWidth(choiceLines[submitY].split("›Submit")[0]);
+      input(`\x1b[<0;${submitX + 1};${submitY + 1}M`);
+      input(`\x1b[<0;${submitX + 1};${submitY + 1}m`);
+      for (let retry = 0; retry < 100 && requests < 5; retry++) await delay(10);
+      assert.equal(requests, 5, "clicking the visible button must submit");
+      await choice;
+      assert.ok(manager.getBranch().some(entry => entry.type === "message" && entry.message.role === "toolResult"
+        && entry.message.toolCallId === "choice-fixture" && entry.message.content.some(block => block.type === "text"
+          && block.text === '{"selected":[1]}')));
+    } finally {
+      await runtime.session.abort();
+      await choice.catch(() => {});
+    }
+    rows = 24;
+    assert.match(text(), /clear-progress expand/);
+    assert.match(text(), /Fixture footer/);
   } finally {
     finishFirstResponse();
     await main?.catch(() => {});

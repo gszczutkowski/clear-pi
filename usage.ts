@@ -1,7 +1,10 @@
+import { createHash } from "node:crypto";
+
 // Only the normalized quota snapshot survives a request. Never retain response bodies.
 export const USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
 export const CACHE_MS = 5 * 60_000;
 export const RETRY_MS = 60_000;
+const MAX_DATE_MS = 8.64e15;
 export type Auth = { auth: { apiKey?: string; baseUrl?: string } } | undefined;
 export type Window = { kind: "primary" | "secondary"; used: number; seconds?: number; resetAt?: number };
 export type Snapshot = { windows: Window[]; at: number; blocked: boolean };
@@ -23,7 +26,7 @@ export function parseUsage(data: unknown, now: number): Snapshot {
     if (!finite(item.used_percent) || item.used_percent < 0 || item.used_percent > 100) continue;
     const seconds = finite(item.limit_window_seconds) && item.limit_window_seconds > 0 ? item.limit_window_seconds : undefined;
     let resetAt: number | undefined;
-    if (finite(item.reset_at) && item.reset_at >= 0 && item.reset_at <= 8.64e12) resetAt = item.reset_at * 1000;
+    if (finite(item.reset_at) && item.reset_at >= 0 && item.reset_at <= MAX_DATE_MS / 1000) resetAt = item.reset_at * 1000;
     else if (finite(item.reset_after_seconds) && item.reset_after_seconds >= 0 && item.reset_after_seconds <= 31536000)
       resetAt = now + item.reset_after_seconds * 1000;
     windows.push({ kind, used: item.used_percent, seconds, resetAt });
@@ -83,7 +86,51 @@ export function duration(ms: number): string {
   return `${Math.floor(minutes / 1440)}d${Math.floor(minutes % 1440 / 60)}h`;
 }
 
+export function parseKiroUsage(data: unknown, now: number): Snapshot {
+  const raw = record(data);
+  const buckets = Array.isArray(raw?.usageBreakdownList) ? raw.usageBreakdownList : [raw?.usageBreakdown];
+  const bucket = buckets.map(record).find(item => item?.resourceType === "CREDIT");
+  if (!bucket) throw new UsageError("unsupported response");
+  const count = (item: Record<string, unknown>, field: string) => item[`${field}WithPrecision`] ?? item[field];
+  let used = count(bucket, "currentUsage"), limit = count(bucket, "usageLimit");
+  if (!finite(used) || used < 0 || !finite(limit) || limit < 0) throw new UsageError("unsupported response");
+  const trial = record(bucket.freeTrialInfo);
+  const extras = [...(trial?.freeTrialStatus === "ACTIVE" ? [trial] : []),
+    ...(Array.isArray(bucket.bonuses) ? bucket.bonuses.map(record).filter(item => item?.status === "ACTIVE") : [])];
+  for (const extra of extras) {
+    if (!extra) continue;
+    const u = count(extra, "currentUsage"), l = count(extra, "usageLimit");
+    if (finite(u) && u >= 0 && finite(l) && l > 0) { used += u; limit += l; }
+  }
+  if (!finite(used) || !finite(limit) || limit <= 0) throw new UsageError("unsupported response");
+  const reset = bucket.nextDateReset ?? raw?.nextDateReset;
+  const resetAt = typeof reset === "number" ? reset * 1000 : typeof reset === "string" ? Date.parse(reset) : NaN;
+  return { at: now, blocked: used >= limit, windows: [{ kind: "primary", used: Math.min(100, used / limit * 100),
+    ...(resetAt >= 0 && resetAt <= MAX_DATE_MS ? { resetAt } : {}) }] };
+
+}
+
+export type UsageProvider = { provider: "openai-codex" | "kiro"; region?: string; profileArn?: string };
+
+function httpsEndpoint(value: string | undefined): URL | undefined {
+  if (!value) return;
+  const url = URL.parse(value);
+  if (url?.protocol === "https:" && !url.port && !url.username && !url.password) return url;
+}
+
+/** Provider auth may omit baseUrl, so verify the actual model before resolving a token. */
+export function kiroUsageProvider(model: { baseUrl?: string; kiroRegion?: string; kiroProfileArn?: string },
+  profileOverride = process.env.KIRO_PROFILE_ARN): UsageProvider | undefined {
+  const host = httpsEndpoint(model.baseUrl)?.hostname ?? "";
+  const region = /^runtime\.([a-z]{2}(?:-[a-z]+)+-\d)\.kiro\.dev$/.exec(host)?.[1];
+  if (!region || (model.kiroRegion !== undefined && model.kiroRegion !== region)) return;
+  // Match the provider's runtime selection: model metadata, then its explicit override, then discovery.
+  return { provider: "kiro", region, profileArn: model.kiroProfileArn || profileOverride?.trim() || undefined };
+}
+
 export class UsageClient {
+  readonly provider: UsageProvider;
+  get label(): string { return this.provider.provider === "kiro" ? "Kiro" : "Codex"; }
   snapshot?: Snapshot;
   failure?: Failure;
   private account?: string;
@@ -93,7 +140,7 @@ export class UsageClient {
   private controller?: AbortController;
   private disposed = false;
   private deps: { fetch: typeof fetch; now: () => number; timeoutMs?: number };
-  constructor(deps: { fetch: typeof fetch; now: () => number; timeoutMs?: number }) { this.deps = deps; }
+  constructor(deps: { fetch: typeof fetch; now: () => number; timeoutMs?: number }, provider: UsageProvider = { provider: "openai-codex" }) { this.deps = deps; this.provider = provider; }
 
   nextRefreshAt(): number {
     if (this.disposed || this.pending) return Infinity;
@@ -140,6 +187,10 @@ export class UsageClient {
         this.authPending ??= Promise.resolve().then(resolveAuth).finally(() => { this.authPending = undefined; });
         const resolved = await this.authPending;
         signal.throwIfAborted();
+        if (this.provider.provider === "kiro") {
+          await this.loadKiro(resolved, signal);
+          return;
+        }
         const { token, account } = requestIdentity(resolved);
         if (this.account !== account) this.snapshot = undefined;
         this.account = account;
@@ -164,6 +215,56 @@ export class UsageClient {
         if (this.failure === "login required" || this.failure === "unsupported auth" || this.failure === "access denied") this.snapshot = undefined;
       }
     } finally { clearTimeout(timer); }
+  }
+
+  private async loadKiro(resolved: Auth, signal: AbortSignal): Promise<void> {
+    const token = resolved?.auth.apiKey;
+    if (!token) throw new UsageError("login required");
+    if (/\s/.test(token) || token.length > 32768) throw new UsageError("unsupported auth");
+    const region = this.provider.region ?? "us-east-1";
+    if (!/^[a-z]{2}(?:-[a-z]+)+-\d$/.test(region)) throw new UsageError("unsupported auth");
+    const origin = `https://management.${region}.kiro.dev`;
+    if (resolved?.auth.baseUrl) {
+      const endpoint = httpsEndpoint(resolved.auth.baseUrl)?.origin;
+      if (endpoint !== `https://runtime.${region}.kiro.dev` && endpoint !== origin) throw new UsageError("unsupported auth");
+    }
+    const account = createHash("sha256").update(`${region}:${token}`).digest("hex");
+    if (this.account !== account) this.snapshot = undefined;
+    this.account = account;
+    const headers: Record<string, string> = { Authorization: `Bearer ${token}`, Accept: "application/json" };
+    if (token.startsWith("ksk_")) headers.tokentype = "API_KEY";
+    else {
+      try { if (JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString()).aud === "api://kiro") headers.tokentype = "EXTERNAL_IDP"; }
+      catch { /* Opaque Kiro tokens are also supported. */ }
+    }
+    const request = async (path: string, post = false, extraHeaders: Record<string, string> = {}): Promise<unknown> => {
+      const response = await this.deps.fetch(`${origin}/${path}`, { method: post ? "POST" : "GET",
+        redirect: "error", cache: "no-store", signal, headers: { ...headers, ...(post ? { "Content-Type": "application/json" } : {}), ...extraHeaders },
+        ...(post ? { body: "{}" } : {}) });
+      signal.throwIfAborted();
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        throw new UsageError(response.status === 401 ? "login required" : response.status === 403 ? "access denied" : response.status === 429 ? "rate limited" : "unavailable");
+      }
+      return readUsage(response);
+    };
+    let profile = this.provider.profileArn;
+    if (!profile) {
+      if (token.startsWith("ksk_")) {
+        if (region !== "us-east-1") throw new UsageError("unsupported auth");
+        profile = record(record(await request("", true, { "Content-Type": "application/x-amz-json-1.0",
+          "X-Amz-Target": "AmazonCodeWhispererService.GetProfile" }))?.profile)?.arn as string | undefined;
+      } else {
+        const profiles = record(await request("List-Available-Profiles", true))?.profiles;
+        if (Array.isArray(profiles)) profile = profiles.map(record).find(p => typeof p?.arn === "string")?.arn as string | undefined;
+      }
+    }
+    if (typeof profile !== "string" || !profile) throw new UsageError("unsupported response");
+    const query = new URLSearchParams({ profileArn: profile, origin: "KIRO_CLI", resourceType: "CREDIT", isEmailRequired: "false" });
+    const snapshot = parseKiroUsage(await request(`Get-Usage-Limits?${query}`), this.deps.now());
+    signal.throwIfAborted();
+    this.snapshot = snapshot;
+    this.failure = undefined;
   }
 
   dispose(): void {

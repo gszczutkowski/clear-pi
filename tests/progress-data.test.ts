@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readdirSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readdirSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -122,7 +122,7 @@ test("no guessed task names: exact binding/authority/attempt or attempt runIds o
     assert.equal(withoutPlan.title, null);
     assert.equal(withoutPlan.tasks.length, 0); assert.equal(withoutPlan.unassigned.length, 1);
     const compact = renderProgress(withoutPlan, 80, { compact: true }).join("\n");
-    assert.match(compact, /coordinator ⟦ 󱙺 ⟧ · Review complete/);
+    assert.match(compact, /coordinator ⟦ 󰒍 ⟧ · Review complete/);
     assert.doesNotMatch(compact, /Stages:|Unassigned runs|Operations/);
     assert.match(renderProgressHtml(withoutPlan), /coordinator: coordinator.*Delivery: completed/s);
   } finally { f.close(); }
@@ -251,18 +251,18 @@ test("projected outcomes are consistent in all reports and ordinary prose is not
     } });
     delivery("prose", { response: "Partial updates are now supported; all tests passed." });
     let { view } = await readProgress(f.manager);
-    assert.match(renderProgress(view, 140).join("\n"), /⟦ 󱙺 ⟧/);
+    assert.match(renderProgress(view, 140).join("\n"), /⟦ 󰒍 ⟧/);
     assert.match(renderProgressHtml(view), /Outcome: not recorded/);
     delivery("heading", { response: "Checks completed.\n## Verdict: BLOCKED — awaiting approval" });
     ({ view } = await readProgress(f.manager));
-    assert.match(renderProgress(view, 140).join("\n"), /⟦ 󱙻 ⟧/);
+    assert.match(renderProgress(view, 140).join("\n"), /⟦ 󰒎 ⟧/);
     assert.match(renderProgressHtml(view), /Outcome: blocked/);
     delivery("structured", {
       response: "# Code Review\n**Verdict:** APPROVED\n\n## Summary\nThe review looks good.",
       structuredResult: { status: "partial", summary: "Awaiting approval", artifacts: [], checks: [], unmetCriterionIds: [], risks: [] },
     });
     ({ view } = await readProgress(f.manager));
-    assert.match(renderProgress(view, 140).join("\n"), /⟦ 󱙻 ⟧/);
+    assert.match(renderProgress(view, 140).join("\n"), /⟦ 󰒎 ⟧/);
     for (const text of [renderProgress(view, 140, { details: true }).join("\n"), renderProgressHtml(view)]) {
       assert.match(text, /Status: in_review/);
       assert.match(text, /Outcome: partial/);
@@ -442,5 +442,50 @@ test("cache loads only new or changed event files and revalidates the current br
     assert.equal(rejected.view.unassigned.length, 0);
     assert.ok(!rejected.view.incomplete); // Previously authorized files are now valid siblings.
     assert.deepEqual(loaded, []);
+  } finally { f.close(); }
+});
+
+test("exact history notifications cover overwrites, creations and deletions without enumerating unchanged entries", async () => {
+  const f = fixture();
+  try {
+    const read = createProgressReader();
+    f.event("coordinator", f.coordinator, "assignment", "First");
+    f.put(`${f.coordinator.child.sessionFile}.launch-profile.json`, f.profile(f.coordinator, "coordinator"));
+    const result = f.event("coordinator", f.coordinator, "result", "Initial result");
+    const name = `${result.id}.json`;
+    const path = join(f.history, name);
+    const changes = (...names: string[]) => new Map([[f.history, new Set(names)]]);
+    const before = await read(f.manager);
+    assert.equal(before.view.unassigned[0].summary, "Initial result");
+    f.put(path, { ...result, summary: "Changed result" });
+    const newer = f.event("other", f.coordinator, "assignment", "New run");
+    const newerName = `${newer.id}.json`;
+    const exact = await read(f.manager, changes(name, newerName));
+    assert.equal(exact.view.unassigned.find(run => run.id === "coordinator")?.summary, "Changed result");
+    assert.ok(exact.view.unassigned.some(run => run.id === "other"));
+    assert.deepEqual(exact, await read(f.manager));
+    rmSync(path);
+    // Deliberately omit a notification: only a requested full scan should discover this stray file.
+    f.put(join(f.history, "unreported.txt"), "Unexpected file");
+    const deleted = await read(f.manager, changes(name));
+    assert.equal(deleted.view.unassigned.find(run => run.id === "coordinator")?.summary, undefined);
+    assert.equal(deleted.view.incomplete, undefined);
+    assert.ok((await read(f.manager)).view.incomplete);
+  } finally { f.close(); }
+});
+
+test("incremental history falls back when its directory identity changes and still verifies custody", async () => {
+  const f = fixture();
+  try {
+    const read = createProgressReader();
+    const old = f.event("old", f.coordinator, "assignment", "Old directory");
+    assert.equal((await read(f.manager)).view.unassigned[0].id, "old");
+    renameSync(f.history, `${f.history}-old`);
+    f.event("fresh", f.coordinator, "assignment", "Replacement directory");
+    const changes = new Map([[f.history, new Set([`${old.id}.json`])]]);
+    assert.deepEqual((await read(f.manager, changes)).view.unassigned.map(run => run.id), ["fresh"]);
+    f.branch[0].data.branchToken = "different";
+    f.branch[1].data = { ...f.coordinator, rootBranchToken: "different" };
+    assert.deepEqual((await read(f.manager, changes)).view.unassigned, []);
   } finally { f.close(); }
 });

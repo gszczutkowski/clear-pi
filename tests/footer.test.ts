@@ -15,6 +15,7 @@ const assistant = { type: "message", message: { role: "assistant", usage } };
 function harness() {
   const events = new Map<string, Function>();
   const commands = new Map<string, any>();
+  const tools: string[] = [];
   const statuses = new Map<string, string>();
   const notices: string[] = [];
   let branch = "main", unsubscribed = 0, renders = 0;
@@ -28,8 +29,9 @@ function harness() {
     modelRegistry: { getProviderAuth: async () => undefined },
     ui: { setFooter: (factory: any) => { component?.dispose(); component = factory?.({ requestRender: () => renders++ }, theme, data); },
       notify: (text: string) => notices.push(text) } };
-  clearPi({ on: (name: string, fn: Function) => events.set(name, fn), registerCommand: (name: string, cmd: any) => commands.set(name, cmd) } as any);
-  return { events, commands, statuses, notices, ctx, data, component: () => component,
+  clearPi({ registerTool(tool: { name: string }) { tools.push(tool.name); },
+    on: (name: string, fn: Function) => events.set(name, fn), registerCommand: (name: string, cmd: any) => commands.set(name, cmd) } as any);
+  return { events, commands, tools, statuses, notices, ctx, data, component: () => component,
     renders: () => renders, unsubscribed: () => unsubscribed,
     switchGit: (name: string) => { branch = name; branchChanged?.(); } };
 }
@@ -49,10 +51,22 @@ test("only clear-progress is registered; old commands cannot become model prompt
   assert.equal(handler({ text: "/clear-pi", source: "extension" }, h.ctx), undefined);
 });
 
+test("questionnaire is registered only when an interactive TUI session starts", async () => {
+  for (const mode of ["print", "json", "rpc", "tui"]) {
+    const h = harness();
+    const ctx = { ...h.ctx, mode };
+    assert.deepEqual(h.tools, []);
+    try {
+      await h.events.get("session_start")!({}, ctx);
+      assert.deepEqual(h.tools, mode === "tui" ? ["clear_pi_questionnaire"] : []);
+    } finally { h.events.get("session_shutdown")!({}, ctx); }
+  }
+});
+
 test("footer, summary and full report share configured runtime symbols; HTML uses labels", () => {
   const h = harness();
   const { footer, progressIcons } = parseSettings({ footer: { model: { icon: "[M]" }, thinking: { icon: "[T]" } } });
-  const footerText = renderFooter(h.ctx, theme, h.data, undefined, 160, 0, footer).map(strip).join("\n");
+  const footerText = renderFooter(h.ctx, h.data, undefined, 160, 0, footer).map(strip).join("\n");
   assert.match(footerText, /\[M\] gpt-mock.*\[T\] high/);
   const view = { title: null, tasks: [], unassigned: [{ id: "1", name: "Task", role: "worker", task: "Check", status: "SAVED",
     model: "openai-codex/gpt-mock", thinking: "high", children: [] }] };
@@ -67,7 +81,7 @@ test("footer, summary and full report share configured runtime symbols; HTML use
 test("actual footer component renders requested Unicode, Windows cwd, metrics and optional statuses", async () => {
   const h = harness();
   try {
-    h.events.get("session_start")!({}, h.ctx);
+    await h.events.get("session_start")!({}, h.ctx);
     await new Promise(resolve => setImmediate(resolve));
     let lines = h.component().render(300).map(strip);
     assert.equal(lines.length, 2);
@@ -97,6 +111,26 @@ test("actual footer component renders requested Unicode, Windows cwd, metrics an
   assert.equal(h.unsubscribed(), 1);
 });
 
+test("changing thinking level repaints the footer without scheduling a progress read", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const h = harness();
+  let reads = 0;
+  h.ctx.model.provider = "offline";
+  h.ctx.ui.setWidget = () => {};
+  Object.assign(h.ctx.sessionManager, { getBranch: () => { reads++; return []; }, getHeader: () => null,
+    getSessionFile: () => undefined, getSessionDir: () => "." });
+  try {
+    await h.events.get("session_start")!({}, h.ctx);
+    assert.equal(reads, 1);
+    const renders = h.renders();
+    h.events.get("thinking_level_select")!({}, { ...h.ctx, thinkingLevel: "low" });
+    assert.ok(h.renders() > renders);
+    t.mock.timers.tick(1000);
+    assert.equal(reads, 1);
+    assert.match(strip(h.component().render(300)[1]), /low/);
+  } finally { h.events.get("session_shutdown")!({}, h.ctx); }
+});
+
 test("footer fields can be hidden independently without empty lines or separators", () => {
   const h = harness();
   const fields = parseSettings({ footer: { cwd: false, model: false, thinking: false, sent: false,
@@ -104,7 +138,7 @@ test("footer fields can be hidden independently without empty lines or separator
   h.ctx.sessionManager.getBranch = () => { throw new Error("hidden token counters must not be scanned"); };
   h.ctx.getContextUsage = () => { throw new Error("hidden context must not be fetched"); };
   h.statuses.set("test", "hidden status");
-  const render = (options: typeof fields) => renderFooter(h.ctx, theme, h.data as any, undefined, 200, 0, options).map(strip);
+  const render = (options: typeof fields) => renderFooter(h.ctx, h.data as any, undefined, 200, 0, options).map(strip);
   assert.deepEqual(render(fields), [`${icons.git} main`]);
   const noGit = { ...fields, gitBranch: { ...fields.gitBranch, enabled: false } };
   assert.deepEqual(render({ ...noGit, model: { ...fields.model, enabled: true } }), [`${icons.model} gpt-mock`]);
@@ -121,7 +155,7 @@ test("every configured footer icon is rendered independently and can be blank", 
     sent: { icon: "↑" }, received: { icon: "↓" }, context: { icon: "C" }, codexQuota: { icon: "@" },
     extensionStatuses: { icon: "i" },
   } }).footer;
-  const render = (width: number) => renderFooter(h.ctx, theme, h.data as any, client, width, 0, footer).map(strip);
+  const render = (width: number) => renderFooter(h.ctx, h.data as any, client, width, 0, footer).map(strip);
   const [path, metrics, statuses] = render(300);
   assert.equal(path, "📁 E:\\Repositories\\界面 (枝 main)");
   assert.match(metrics, /^gpt-mock • T high • ↑ 330 • ↓ 40 • C 12\.5% • Codex .* • @ 1m$/);
@@ -136,7 +170,7 @@ test("semantic colors use exact thresholds and leave base fields unstyled", () =
   h.ctx.thinkingLevel = "medium";
   for (const [percent, color] of [[0, null], [50, null], [50.1, colors.orange], [79.9, colors.orange], [80, colors.red], [100, colors.red]] as const) {
     h.ctx.getContextUsage = () => ({ percent });
-    const lines = renderFooter(h.ctx, theme, h.data as any, undefined, 500);
+    const lines = renderFooter(h.ctx, h.data as any, undefined, 500);
     assert.equal(lines[0], strip(lines[0]));
     const field = `${icons.context} ${percent.toFixed(1)}%`;
     assert.ok(lines[1].includes(color ? painted(color, field) : field));
@@ -145,7 +179,7 @@ test("semantic colors use exact thresholds and leave base fields unstyled", () =
   h.ctx.getContextUsage = () => ({ percent: 0 });
   for (const level of ["off", "minimal", "low", "medium", "high", "xhigh", "max"]) {
     h.ctx.thinkingLevel = level;
-    const line = renderFooter(h.ctx, theme, h.data as any, undefined, 500)[1];
+    const line = renderFooter(h.ctx, h.data as any, undefined, 500)[1];
     const field = `${icons.thinking} ${level}`;
     if (level === "medium") assert.equal(line, strip(line));
     else assert.ok(line.includes(painted(["off", "minimal", "low"].includes(level) ? colors.blue : colors.red, field)));
@@ -172,7 +206,7 @@ test("active-branch tokens include cache, tool and summary usage without totalTo
   assert.deepEqual(branchTokens(h.ctx), { sent: 0, received: 0 });
   for (const context of [undefined, { percent: null, tokens: null }, { percent: NaN }, { percent: 0 }]) {
     h.ctx.getContextUsage = () => context;
-    const line = strip(renderFooter(h.ctx, theme, h.data as any, undefined, 300)[1]);
+    const line = strip(renderFooter(h.ctx, h.data as any, undefined, 300)[1]);
     assert.ok(line.includes(context?.percent === 0 ? "0.0%" : "?%"));
   }
 });
@@ -190,7 +224,7 @@ test("footer caches active branch tokens and context until the session, leaf, en
     getBranch: () => { branchReads++; return entries; },
   };
   h.ctx.getContextUsage = () => { contextReads++; return { percent }; };
-  const render = (width = 300) => strip(renderFooter(h.ctx, theme, h.data as any, undefined, width)[1]);
+  const render = (width = 300) => strip(renderFooter(h.ctx, h.data as any, undefined, width)[1]);
   assert.ok(render().includes(`${icons.sent} 330`));
   assert.ok(render(250).includes("12.5%"));
   assert.deepEqual([branchReads, contextReads], [1, 1]);
@@ -250,11 +284,11 @@ test("quota rendering: bars, both windows, reset countdown, unknown, stale, erro
   assert.ok(quotaText(client, 0).includes(`${icons.reset} ?`));
   assert.match(quotaText(client, 0), /limited/);
   const h = harness();
-  const compact = strip(renderFooter(h.ctx, theme, h.data as any, client, 120, 0)[1]);
+  const compact = strip(renderFooter(h.ctx, h.data as any, client, 120, 0)[1]);
   assert.match(compact, /5h.*75%.*7d0h.*0%/);
   assert.equal(compact.split(icons.reset).length, 3);
   for (let width = 0; width <= 250; width++) {
-    for (const line of renderFooter(h.ctx, theme, h.data as any, client, width, 0)) assert.ok(visibleWidth(line) <= width);
+    for (const line of renderFooter(h.ctx, h.data as any, client, width, 0)) assert.ok(visibleWidth(line) <= width);
   }
   assert.match(quotaText(client, CACHE_MS), /stale/);
   assert.match(quotaText(client, 3600000), /due.*stale/);
@@ -265,6 +299,66 @@ test("quota rendering: bars, both windows, reset countdown, unknown, stale, erro
   client.snapshot = parseUsage({ rate_limit: { secondary_window: { used_percent: 0 } } }, 0);
   assert.match(quotaText(client, 0), /^Codex secondary \[▰▰▰▰▰▰▰▰\] 100%/);
   client.dispose();
+});
+
+test("Kiro models resolve Kiro auth and switching providers replaces quota state", async (t) => {
+  const h = harness();
+  const providers: string[] = [];
+  const urls: string[] = [];
+  h.ctx.modelRegistry.getProviderAuth = async (provider: string) => {
+    providers.push(provider);
+    return { auth: { apiKey: "kiro-token" } };
+  };
+  t.mock.method(globalThis, "fetch", async (url: unknown) => {
+    urls.push(String(url));
+    return Response.json({ usageBreakdownList: [{ resourceType: "CREDIT", currentUsage: 25, usageLimit: 100 }] });
+  });
+  const ctx = { ...h.ctx, model: { provider: "kiro", id: "claude-test", baseUrl: "https://runtime.eu-central-1.kiro.dev/", kiroProfileArn: "test-profile" } };
+  try {
+    await h.events.get("session_start")!({}, ctx);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(providers, ["kiro"]);
+    assert.equal(urls.length, 1);
+    assert.match(urls[0], /^https:\/\/management\.eu-central-1\.kiro\.dev\/Get-Usage-Limits/);
+    assert.match(strip(h.component().render(300)[1]), /Kiro.*75%/);
+    h.events.get("model_select")!({}, { ...ctx, model: { ...ctx.model, id: "codex-test" } });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(providers.length, 1);
+    h.events.get("model_select")!({}, h.ctx);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(providers, ["kiro", "openai-codex"]);
+    assert.doesNotMatch(strip(h.component().render(300)[1]), /Kiro.*75%/);
+  } finally { h.events.get("session_shutdown")!({}, ctx); }
+});
+
+test("Kiro proxy models never resolve provider auth or poll, even with valid-looking metadata", async (t) => {
+  const h = harness();
+  let authCalls = 0, requests = 0;
+  h.ctx.modelRegistry.getProviderAuth = async () => { authCalls++; return { auth: { apiKey: "test-token" } }; };
+  t.mock.method(globalThis, "fetch", async () => {
+    requests++;
+    return Response.json({ usageBreakdownList: [{ resourceType: "CREDIT", currentUsage: 25, usageLimit: 100 }] });
+  });
+  const model = { provider: "kiro", id: "kiro-test", kiroRegion: "us-east-1", kiroProfileArn: "profile" };
+  const proxy = { ...h.ctx, model: { ...model, baseUrl: "https://proxy.example.invalid" } };
+  const line = () => strip(h.component().render(300)[1]);
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  try {
+    await h.events.get("session_start")!({}, proxy);
+    await tick();
+    assert.deepEqual([authCalls, requests], [0, 0]);
+    assert.match(line(), /Kiro unsupported endpoint/);
+    const valid = { ...proxy, model: { ...model, baseUrl: "https://runtime.us-east-1.kiro.dev" } };
+    h.events.get("model_select")!({}, valid);
+    await tick();
+    assert.deepEqual([authCalls, requests], [1, 1]);
+    assert.match(line(), /Kiro.*75%/);
+    h.events.get("model_select")!({}, proxy);
+    await tick();
+    assert.deepEqual([authCalls, requests], [1, 1]);
+    assert.match(line(), /Kiro unsupported endpoint/);
+    assert.doesNotMatch(line(), /75%/);
+  } finally { h.events.get("session_shutdown")!({}, proxy); }
 });
 
 test("quota schedules only countdown, expiry and retry work; provider switch and shutdown cancel it", async (t) => {
@@ -283,7 +377,7 @@ test("quota schedules only countdown, expiry and retry work; provider switch and
   const tick = async (ms: number) => { t.mock.timers.tick(ms); await new Promise(resolve => setImmediate(resolve)); };
   const line = () => strip(h.component().render(300)[1]);
   try {
-    h.events.get("session_start")!({}, other);
+    await h.events.get("session_start")!({}, other);
     let before = h.renders();
     await tick(CACHE_MS);
     assert.deepEqual([h.renders() - before, authCalls, calls], [0, 0, 0]);
@@ -347,14 +441,15 @@ test("shutdown aborts pending quota and prevents late footer updates", async () 
   let calls = 0;
   globalThis.fetch = async () => { calls++; throw new Error("must not fetch"); };
   try {
-    h.events.get("session_start")!({}, h.ctx);
+    await h.events.get("session_start")!({}, h.ctx);
     await new Promise(resolve => setImmediate(resolve));
     h.events.get("session_shutdown")!({}, h.ctx);
     const stopped = h.renders();
+    const notices = h.notices.slice();
     release(undefined);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(h.renders(), stopped);
-    assert.equal(h.notices.length, 0);
+    assert.deepEqual(h.notices, notices);
     assert.equal(calls, 0);
   } finally { h.events.get("session_shutdown")!({}, h.ctx); globalThis.fetch = original; }
 });

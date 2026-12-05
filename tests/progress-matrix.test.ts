@@ -10,11 +10,11 @@ test("coordinated summary has framed header, formal states, ordered individual r
   const lines = renderProgress(view, 150, { compact: true, maxRuns: 0 });
   const output = lines.join("\n");
   assert.ok(lines.length <= 10);
-  assert.match(lines[0], /^╭─ Main Agent ─+ 󰄬 1\/2 · 󱙺 5 ─╮$/);
+  assert.match(lines[0], /^╭─ Main Agent ─+ 󰗡 1\/2 · 󱙺 5 ─╮$/);
   assert.equal(visibleWidth(lines[0]), visibleWidth(lines.at(-1)!));
-  assert.match(output, /󰄬 F01.A 中文 feature/);
-  assert.match(output, /󰂭 T2 Other/);
-  assert.match(output, /⟦ 󱙺 󰢻 󰛑 󱏵 ⟧ · Coordinated result/);
+  assert.match(output, /󰗡 F01.A 中文 feature/);
+  assert.match(output, /󰍷 T2 Other/);
+  assert.match(output, /⟦ 󰒍 󰢻 󰛑 󱏵 ⟧ · Coordinated result/);
   assert.doesNotMatch(output, /accepted\/complete|normal\/failed|one icon\/run|tester\/UI/);
   assert.doesNotMatch(output, /PARTIAL|Verdict:/);
   assert.match(renderProgress(view, 150, { details: true }).join("\n"), /Verdict: CHANGES_REQUIRED/);
@@ -28,7 +28,7 @@ test("reported problems cross only the reporting run, including partial and bloc
     run("reviewer", "## VERDICT — PARTIAL"),
     run("worker", "Zapisano raport recenzenta (PARTIAL). Kontrole PASS."),
     run("worker", "STATUS: BLOCKED"), run("worker", "PASS — no failed tests")];
-  assert.match(renderProgress(view, 250).join("\n"), /⟦ 󱙻 󱏏 󰛑 󰢻 󱏏 󰢻 ⟧/);
+  assert.match(renderProgress(view, 250).join("\n"), /⟦ 󰒎 󱏏 󰛑 󰢻 󱏏 󰢻 ⟧/);
 });
 
 test("all descendant role failures survive repair and display limits; reports are coordinator-only", () => {
@@ -36,13 +36,13 @@ test("all descendant role failures survive repair and display limits; reports ar
   root.children = [run("worker", "PASS"), { ...run("worker"), status: "FAILURE REPORTED" }, run("worker", "PASS"),
     ...["tester", "reviewer", "documenter", "scout", "architect", "custom"].map(role => ({ ...run(role), status: "FAILURE REPORTED" }))];
   const output = renderProgress(view, 250, { maxRuns: 0 }).join("\n");
-  assert.match(output, /⟦ 󱙺 󰢻 󱏏 󰢻 󱏵 󰛑 󱘡 󰮁 󱕛 󱙻 ⟧/);
+  assert.match(output, /⟦ 󰒍 󰢻 󱏏 󰢻 󱏵 󰛑 󱘡 󰮁 󱕛 󱙻 ⟧/);
   assert.doesNotMatch(output, /×\d/);
   // A later successful worker does not hide or transfer the second worker's failure.
   assert.equal(output.split("\n")[1].match(/󱏏/g)?.length, 1);
   root.summary = undefined;
   assert.match(renderProgress(view, 150).join("\n"), /no coordinator text/);
-  assert.match(renderProgress(view, 150).join("\n"), /󰄬 1\/2/);
+  assert.match(renderProgress(view, 150).join("\n"), /󰗡 1\/2/);
 });
 
 test("summary width, sanitization, cycle bounds, hidden rows and preserved feature IDs", () => {
@@ -56,14 +56,18 @@ test("summary width, sanitization, cycle bounds, hidden rows and preserved featu
     assert.ok(lines.every(line => !/[\x1b\n\u202e]/.test(line)));
   }
   assert.match(renderProgress(view, 150).join("\n"), /rows hidden/);
-  assert.match(renderProgress(view, 150, { maxTasks: 1 }).join("\n"), /13 rows hidden/);
-  assert.match(renderProgress(view, 150).join("\n"), /\+\? ⟧/);
-  assert.match(renderProgress(view, 150).join("\n"), /Coordinated result/);
+  const limited = renderProgress(view, 150, { maxTasks: 1 }).join("\n");
+  assert.match(limited, /13 rows hidden/);
+  assert.match(limited, /T14 Long task title/);
+  const expanded = renderProgress(view, 150, { compact: false, maxTasks: view.tasks.length }).join("\n");
+  assert.match(expanded, /\+\? ⟧/);
+  assert.match(expanded, /Coordinated result/);
+  assert.doesNotMatch(expanded, /[\x1b\u202e]/);
 });
 
 test("standalone coordinators and nested detection use summary; no coordinator preserves Agents", () => {
   const standalone: ProgressView = { title: null, tasks: [], unassigned: [run("coordinator", "Saved coordinator feedback")] };
   assert.match(renderProgress(standalone, 150).join("\n"), /Saved coordinator feedback/);
   const view = fixture(); view.tasks[0].runs[0].role = "worker";
-  assert.match(renderProgress(view, 100).join("\n"), /󰄬 2\/2 · 󱙺 5/);
+  assert.match(renderProgress(view, 100).join("\n"), /󰗡 2\/2 · 󱙺 5/);
 });

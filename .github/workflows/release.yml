@@ -25,15 +25,15 @@ jobs:
       - run: npm run check:version
       - run: npm run typecheck
       - run: npm test
-      - run: npm run check:package
-      - name: Build package and tag the exact merged commit
+      - run: npm run check:package -- --emit "$RUNNER_TEMP"
+      - name: Tag the exact merged commit
         id: version
         shell: bash
         run: |
           set -euo pipefail
           version=$(node -p 'JSON.parse(require("fs").readFileSync("package.json")).version')
           tag="v$version"
-          npm pack --pack-destination "$RUNNER_TEMP"
+          test -f "$RUNNER_TEMP/clear-pi-$version.tgz"
           # A rerun may reuse this tag, but never move it to different source.
           if git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null; then
             git fetch origin "refs/tags/$tag:refs/tags/$tag"

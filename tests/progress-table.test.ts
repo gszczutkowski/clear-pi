@@ -27,18 +27,17 @@ test("table counts all descendants independently of display limits and uses only
 
     const output = renderProgress(view, 160, { compact, maxRuns: 1 }).join("\n");
 
-    assert.match(output, /󰄬 2\/2 · 󱙺 3/);
+    assert.match(output, /󰗡 2\/2 · 󱙺 3/);
 
-    assert.match(output, /T1: in_review/);
-
-    assert.match(output, /\u{F17A9} 󰢻/u);
-    assert.doesNotMatch(output, /\/abcde worker/);
-
-    assert.match(output, /Saved coordinator report/);
-
-    assert.doesNotMatch(output, /hidden-child|Never borrow|Implemented|╭─ coordinator/);
-
+    assert.match(output, /T2: blocked/);
+    assert.doesNotMatch(output, /T1: in_review/);
     assert.match(output, /1 row hidden/);
+
+    const both = renderProgress(view, 160, { compact, maxRuns: 2 }).join("\n");
+    assert.match(both, /T1: in_review/);
+    assert.match(both, /\u{F17A9} 󰢻/u);
+    assert.match(both, /Saved coordinator report/);
+    assert.doesNotMatch(both, /\/abcde worker|hidden-child|Never borrow|Implemented|╭─ coordinator/);
 
   }
 
@@ -61,8 +60,8 @@ test("partial table reports remain unknown and absent results are not fabricated
 
 test("operation rows sanitize saved content and remain whole at every terminal width", () => {
   const view: ProgressView = { title: null, tasks: [], unassigned: [
+    run("oldest"), run("second"), run("third"),
     { ...run("f17a9123", "Implemented GRC\n\u001b[31mready\u001b[0m\u202e"), name: "issue-implementation", model: "openai-codex/gpt-6.1-sol", thinking: "medium" },
-    run("second"), run("third"), run("fourth"),
   ] };
   for (let width = 0; width <= 250; width++) {
     const lines = renderProgress(view, width, { compact: true });
@@ -73,6 +72,10 @@ test("operation rows sanitize saved content and remain whole at every terminal w
   const lines = renderProgress(view, 140, { compact: true });
   assert.match(lines.join("\n"), /Implemented GRC ready/);
   assert.match(lines.join("\n"), /\u{F17A9} 󰢻  gpt-6.1-sol ·  medium/u);
-  assert.match(lines.join("\n"), /1 row hidden/);
+  assert.match(lines[2], /1 older row hidden/);
+  assert.match(lines[3], /second/);
+  assert.match(lines[5], /third/);
+  assert.match(lines[7], /issue-implementation/);
+  assert.doesNotMatch(lines.join("\n"), /oldest/);
   assert.equal(lines.filter(line => line.includes("model unknown")).length, 2);
 });
